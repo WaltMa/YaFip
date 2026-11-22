@@ -13,3 +13,5 @@ __pycache__/
 web/vendor/*.map
 .DS_Store
 comate
+.comate/
+.coverage

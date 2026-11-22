@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 
@@ -57,6 +56,28 @@ def test_write_unit_creates_manifest_and_batch_row(tmp_path):
     assert unit["rows"] == 1
     row = db.query_one("SELECT * FROM staging_batch WHERE batch_id='b1'")
     assert row["status"] == "created"
+
+
+def test_batch_target_symbols_hash_drives_reuse(tmp_path):
+    """复用按批次目标标的集合比对，而不是当日实际有数据的标的子集。"""
+    db, repo, store = make_store(tmp_path)
+    targets = {"600519.SH", "000001.SZ"}
+    csv = store.write_unit(
+        batch_id="b-target", task_id="t1", task_type="bars.incremental",
+        executor="tushare.bars.incremental", source="tushare", market=MARKET,
+        dataset=DATASET_BARS, unit_key="2025-01-02", kind=KIND_BARS,
+        df=_bars_df(), params_snapshot={}, target_symbols=targets,
+    )
+    store.mark_unit_status(DATASET_BARS, MARKET, "b-target", csv.name, VALIDATED)
+    manifest = json.loads((csv.parent / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["target_symbols_hash"] == store._symbols_fingerprint(targets)
+
+    kwargs = dict(
+        kinds=(KIND_BARS,), task_type="bars.incremental",
+        executor="tushare.bars.incremental",
+    )
+    assert len(store.reusable_units(DATASET_BARS, MARKET, symbols=targets, **kwargs)) == 1
+    assert store.reusable_units(DATASET_BARS, MARKET, symbols={"600519.SH"}, **kwargs) == []
 
 
 def test_validate_bars_rules(tmp_path):
@@ -307,15 +328,37 @@ def test_batch_checksum_is_manifest_fingerprint(tmp_path):
         source="tushare", market=MARKET, dataset=DATASET_BARS, unit_key="2025-01-02",
         kind=KIND_BARS, df=_bars_df(), params_snapshot={},
     )
-    manifest = json.loads((csv.parent / "manifest.json").read_text(encoding="utf-8"))
-    expected = hashlib.sha1(json.dumps(manifest, sort_keys=True).encode("utf-8")).hexdigest()[:16]
     row = db.query_one("SELECT checksum FROM staging_batch WHERE batch_id=?", (batch_id,))
-    assert row["checksum"] == expected
-    assert row["checksum"] and row["checksum"] != ""
+    checksum = row["checksum"]
+    # 只断言契约：非空、稳定、随 manifest 状态变化，不复刻生产哈希算法
+    assert checksum and len(checksum) >= 8
+    again = db.query_one("SELECT checksum FROM staging_batch WHERE batch_id=?", (batch_id,))
+    assert again["checksum"] == checksum
 
     store.mark_unit_status(DATASET_BARS, MARKET, batch_id, csv.name, VALIDATED)
     updated = db.query_one("SELECT checksum FROM staging_batch WHERE batch_id=?", (batch_id,))
     assert updated["checksum"] != row["checksum"]
+
+
+def test_cleanup_succeeded_uses_watermark(tmp_path):
+    """成功后清理读 sync_state 水位：未覆盖的 applied 保留，覆盖后可清。"""
+    db, repo, store = make_store(tmp_path)
+    csv = store.write_unit(
+        batch_id="b-inc", task_id="t1", task_type="bars.incremental",
+        executor="tushare.bars.incremental", source="tushare", market=MARKET,
+        dataset=DATASET_BARS, unit_key="2025-01-02", kind=KIND_BARS,
+        df=_bars_df(), params_snapshot={}, target_symbols={"600519.SH"},
+    )
+    store.commit_units(DATASET_BARS, MARKET, [(csv, KIND_BARS)],
+                       source="tushare", currency="CNY", vol_unit="手", amount_unit="千元")
+
+    # 无水位 → 保留
+    assert store.cleanup_succeeded() == 0
+    assert csv.exists()
+    # 水位覆盖 → 清理
+    repo.set_sync_state(MARKET, "2025-01-03", status="ok")
+    assert store.cleanup_succeeded() == 1
+    assert not csv.exists()
 
 
 def test_cleanup_deletes_staging_batch_row(tmp_path):

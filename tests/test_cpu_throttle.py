@@ -42,12 +42,12 @@ class FakeToken:
 
 
 def test_throttle_sleep_duty_cycle(monkeypatch):
-    """sleep = cpu × (1/budget − 1)；IO 等待不计入（process_time 不随 sleep 前进）。"""
+    """sleep = cpu × (1/budget − 1)；IO 等待不计入（thread_time 不随 sleep 前进）。"""
     sleeps: list[float] = []
     monkeypatch.setattr(time, "sleep", lambda seconds: sleeps.append(seconds))
-    # 必须先 patch：TaskContext.__post_init__ 也消费一次 process_time 作为起点
+    # 必须先 patch：TaskContext.__post_init__ 也消费一次 thread_time 作为起点
     cpu_values = iter([0.02, 0.04, 0.09, 0.14])  # 起点0.02；单元1 cpu=0.02；单元2 cpu=0.05
-    monkeypatch.setattr(time, "process_time", lambda: next(cpu_values))
+    monkeypatch.setattr(time, "thread_time", lambda: next(cpu_values))
 
     center = FakeCenter(budget=0.10)
     ctx = TaskContext(center, "t1", FakeToken())  # type: ignore[arg-type]
@@ -61,7 +61,7 @@ def test_throttle_sleep_duty_cycle(monkeypatch):
     sleeps2: list[float] = []
     monkeypatch.setattr(time, "sleep", lambda seconds: sleeps2.append(seconds))
     cpu2 = iter([0.01, 0.02])  # 起点0.01；单元1 cpu=0.01
-    monkeypatch.setattr(time, "process_time", lambda: next(cpu2))
+    monkeypatch.setattr(time, "thread_time", lambda: next(cpu2))
     center2 = FakeCenter(budget=0.05)
     ctx2 = TaskContext(center2, "t2", FakeToken())  # type: ignore[arg-type]
     ctx2.checkpoint()

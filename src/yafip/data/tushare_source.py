@@ -97,6 +97,8 @@ class RateLimiter:
 
 class TushareSource(DataSource):
     name = "tushare"
+    calendar_chunk_years = 10  # trade_cal 单次最多 6000 行，按 10 年分段
+    calendar_dense = True  # trade_cal 返回全部自然日（含 is_open=0 的休市日）
 
     def __init__(self, repo: Repository, config: ConfigService):
         self.repo = repo
@@ -272,7 +274,7 @@ class TushareSource(DataSource):
         cursor = start_date
         while cursor <= end_date:
             # 单次最多返回 6000 行，按 10 年分段
-            chunk_end = min(date(cursor.year + 9, 12, 31), end_date)
+            chunk_end = min(date(cursor.year + self.calendar_chunk_years - 1, 12, 31), end_date)
             df = self._call(
                 pro.trade_cal,
                 "trade_cal",

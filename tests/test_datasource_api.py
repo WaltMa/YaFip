@@ -154,13 +154,19 @@ def test_datasource_token_is_db_only(tmp_path, monkeypatch):
     assert repo.datasource_token() == "db-token"
 
 
-def test_tushare_source_custom_api_url(tmp_path):
+def test_tushare_source_custom_api_url(tmp_path, monkeypatch):
+    """自定义网关应写入客户端（用可控假客户端断言，不依赖 tushare 私有属性名）。"""
     db = make_db(tmp_path)
     repo = Repository(db)
-    repo.save_datasource("tushare", token="token-123456", api_url="http://127.0.0.1:9999/gateway")
+    repo.save_datasource("tushare", token="token-123456", api_url="http://127.0.0.1:9999/gateway/")
     source = TushareSource(repo, ConfigService(db))
+
+    class FakePro:
+        _DataApi__http_url = None
+
+    monkeypatch.setattr("tushare.pro_api", lambda token, timeout=None: FakePro())
     client = source._pro()
-    assert client._DataApi__http_url == "http://127.0.0.1:9999/gateway"
+    assert client._DataApi__http_url == "http://127.0.0.1:9999/gateway", "尾部斜杠应被去掉"
 
 
 def test_tushare_test_connection_uses_single_light_interface(tmp_path, monkeypatch):

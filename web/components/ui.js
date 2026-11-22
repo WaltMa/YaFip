@@ -49,13 +49,22 @@
   Y.ProgressCell = function (props) {
     const status = props.status || "";
     const percent = Math.round(Number(props.progress || 0));
-    const state = status === "FAILED" ? "exception" : status === "SUCCESS" ? "success" : "active";
+    const killed = status === "KILLED";
+    const state =
+      status === "FAILED"
+        ? "exception"
+        : status === "SUCCESS"
+        ? "success"
+        : killed
+        ? "normal"
+        : "active";
     return html`
       <div style=${{ minWidth: 120 }}>
         <${antd.Progress}
           percent=${percent}
           size="small"
-          status=${status === "RUNNING" || status === "STOPPING" || status === "PENDING" ? state : state}
+          status=${state}
+          strokeColor=${killed ? "#FA8C16" : undefined}
         />
         ${props.stage ? html`<div style=${{ fontSize: 11, color: "#6b7280" }}>${props.stage}</div>` : null}
       </div>

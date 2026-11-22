@@ -90,6 +90,13 @@ def build_context(root: Path) -> AppContext:
     whitelist = WhitelistService(db, repo, config, audit, source)
 
     staging = StagingStore(root, db, repo, AuditService(db))
+    # 任务成功后自动清理过程文件：保留失败/杀死任务的暂存供断点续传，
+    # incremental applied 等水位覆盖后才删（I-10 / I-12）
+    tasks.success_hooks.append(
+        lambda task_id: staging.cleanup_succeeded(
+            config.get_int("staging.retention_days", 30)
+        )
+    )
     fetcher = Fetcher(db, repo, config, source, whitelist, staging)
     ak_fetcher = Fetcher(db, repo, config, akshare_source, whitelist, staging)
     quality = QualityService(db, repo, config, whitelist)
@@ -136,8 +143,13 @@ def _hostname_allowed(host: str | None) -> bool:
     """Host 白名单：仅本机回环地址（防 DNS rebinding 攻击）。"""
     if not host:
         return False
-    hostname = host.split(":")[0].strip("[]").lower()
-    return hostname in ALLOWED_HOSTNAMES
+    try:
+        # 标准 IPv6 Host 形如 [::1]:8203，必须走 URL 解析；
+        # split(":")[0] 会截成空串，导致白名单里的 ::1 永远匹配不上。
+        hostname = urlsplit("//" + host).hostname
+    except ValueError:  # 畸形 Host（如未闭合的 [::1）
+        return False
+    return (hostname or "").lower() in ALLOWED_HOSTNAMES
 
 
 def _origin_matches_host(origin: str, host: str) -> bool:

@@ -5,7 +5,7 @@
 
 CPU 与并发限流完整实现——
 - 全局并发上限（默认 10），超出保持 PENDING 排队，不占用工作线程；
-- 单任务占空比节流：每工作单元后按 process_time() 计量 CPU，sleep = cpu × (1/budget − 1)，
+- 单任务占空比节流：每工作单元后按 thread_time() 计量 CPU，sleep = cpu × (1/budget − 1)，
   IO 等待不计入；验证口径 60s 采样 CPU 时间/墙钟 ≤ budget 核；
 - 全局预算分摊：per_task_budget = min(cpu_ratio, cpu_budget_ratio / active_tasks)，
   防止 1 核机器被并发任务打满；
@@ -85,7 +85,7 @@ class TaskContext:
     _cpu_last: float = field(default=0.0, repr=False)
 
     def __post_init__(self) -> None:
-        self._cpu_last = time.process_time()
+        self._cpu_last = time.thread_time()
 
     # -- 取消 ---------------------------------------------------------------
     @property
@@ -98,7 +98,7 @@ class TaskContext:
 
     def _throttle(self) -> None:
         """占空比节流：按本工作单元 CPU 时间让出 CPU 份额（IO 等待不计入）。"""
-        now = time.process_time()
+        now = time.thread_time()
         elapsed_cpu = now - self._cpu_last
         self._cpu_last = now
         budget = self.center.current_budget()
@@ -123,10 +123,14 @@ class TaskCenter:
         sse: SSEBroker,
         max_workers: int = 2,  # 弃用：并发由 task.max_concurrency（信号量）控制，本参数仅兼容旧调用
         config: Any = None,
+        success_hooks: list[Callable[[str], None]] | None = None,
     ):
         self.db = db
         self.sse = sse
         self.config = config
+        # 任务成功落库后的回调（如清理已完成任务的 staging 过程文件）。
+        # 仅在状态守卫 UPDATE 真实生效时触发，避免 kill 竞态误清；回调异常不影响任务成功。
+        self.success_hooks: list[Callable[[str], None]] = list(success_hooks or [])
         self.max_concurrency = (
             config.get_int("task.max_concurrency", MAX_CONCURRENT_TASKS)
             if config is not None
@@ -369,7 +373,7 @@ class TaskCenter:
         values.append(task_id)
         # 状态守卫：只允许从非终态转移，防止 shutdown/kill 落终态后，
         # 运行线程的迟到 SUCCESS/FAILED 覆盖（互斥失效）
-        self.db.execute(
+        changed = self.db.execute(
             f"UPDATE task SET {', '.join(sets)} WHERE id=? AND status IN ('PENDING','RUNNING','STOPPING')",
             values,
         )
@@ -378,6 +382,13 @@ class TaskCenter:
         elif status == "FAILED":
             self.append_log(task_id, "ERROR", (error or "任务失败")[:1000])
         self._publish(task_id)
+        # 成功且状态确实从活跃态落库：触发清理回调（失败/kill 不清理，保留断点续传）
+        if status == "SUCCESS" and changed:
+            for hook in self.success_hooks:
+                try:
+                    hook(task_id)
+                except Exception as exc:  # noqa: BLE001 - 清理失败不得改变任务成功状态
+                    self.append_log(task_id, "WARN", f"成功后清理失败：{type(exc).__name__}: {exc}")
 
     # -- 进度 / 日志 --------------------------------------------------------
     def update_progress(

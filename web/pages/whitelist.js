@@ -24,11 +24,16 @@
     const [running, setRunning] = React.useState(false);
 
     const [page, setPage] = React.useState(1);
+    const [pageSize, setPageSize] = React.useState(20);
     const [keyword, setKeyword] = React.useState("");
     const [memberData, setMemberData] = React.useState({ items: [], total: 0 });
     const [memberLoading, setMemberLoading] = React.useState(false);
     const [memberModal, setMemberModal] = React.useState(null);
     const [memberSaving, setMemberSaving] = React.useState(false);
+    const [symbolOptions, setSymbolOptions] = React.useState([]);
+    const [symbolSearching, setSymbolSearching] = React.useState(false);
+    const symbolTimer = React.useRef(null);
+    const modalMarket = antd.Form.useWatch("market", memberForm);
 
     const cfg = summary.data || {};
 
@@ -40,7 +45,62 @@
       [summary.data]
     );
 
-    async function loadMembers(nextPage, nextKeyword) {
+    function resetSymbolSearch() {
+      if (symbolTimer.current) {
+        clearTimeout(symbolTimer.current);
+        symbolTimer.current = null;
+      }
+      setSymbolOptions([]);
+      setSymbolSearching(false);
+    }
+
+    async function fetchSymbolOptions(nextMarket, keyword) {
+      const text = String(keyword || "").trim();
+      if (!nextMarket || !text) {
+        setSymbolOptions([]);
+        return;
+      }
+      try {
+        setSymbolSearching(true);
+        const data = await Y.api(
+          "/data/instruments" +
+            Y.qs({ market: nextMarket, keyword: text, page_size: 20 })
+        );
+        setSymbolOptions(
+          (data.items || []).map(function (item) {
+            return {
+              value: item.symbol,
+              label: item.market + " " + item.symbol + (item.name ? " " + item.name : ""),
+            };
+          })
+        );
+      } catch (error) {
+        setSymbolOptions([]);
+      } finally {
+        setSymbolSearching(false);
+      }
+    }
+
+    function onSymbolSearch(keyword) {
+      const nextMarket = modalMarket || market;
+      if (symbolTimer.current) clearTimeout(symbolTimer.current);
+      symbolTimer.current = setTimeout(function () {
+        fetchSymbolOptions(nextMarket, keyword);
+      }, 250);
+    }
+
+    // 弹窗内切换市场时，清空旧候选和已选标的，避免跨市场误提交
+    React.useEffect(
+      function () {
+        if (!memberModal || memberModal.mode !== "add") return;
+        memberForm.setFieldsValue({ symbol: undefined });
+        resetSymbolSearch();
+      },
+      [modalMarket]
+    );
+
+    async function loadMembers(nextPage, nextKeyword, nextPageSize) {
+      const size = nextPageSize || pageSize;
       setMemberLoading(true);
       try {
         const data = await Y.api(
@@ -48,7 +108,7 @@
             Y.qs({
               market: market,
               page_number: nextPage,
-              page_size: 20,
+              page_size: size,
               keyword: nextKeyword || "",
             })
         );
@@ -143,12 +203,14 @@
     }
 
     function openAddMember() {
+      resetSymbolSearch();
       setMemberModal({ mode: "add" });
       memberForm.resetFields();
       memberForm.setFieldsValue({ market: market, symbol: "", reason: "" });
     }
 
     function openEditMember(row) {
+      resetSymbolSearch();
       setMemberModal({ mode: "edit", row: row });
       memberForm.setFieldsValue({ market: row.market, symbol: row.symbol, reason: row.reason || "" });
     }
@@ -171,6 +233,7 @@
         }
         antd.message.success(memberModal.mode === "edit" ? "标的已更新" : "标的已新增");
         setMemberModal(null);
+        resetSymbolSearch();
         summary.reload();
         loadMembers(memberModal.mode === "add" ? 1 : page, keyword);
       } catch (error) {
@@ -294,19 +357,21 @@
         <//>
 
         <${antd.Card} title="白名单明细">
-          <${antd.Space} style=${{ marginBottom: 12 }} wrap>
-            <${antd.Input}
-              placeholder="标的 / 名称"
-              value=${keyword}
-              onChange=${function (event) { setKeyword(event.target.value); }}
-              onPressEnter=${search}
-              allowClear
-              style=${{ width: 220 }}
-            />
-            <${antd.Button} onClick=${search}>查询<//>
-            <${antd.Button} onClick=${resetSearch}>重置<//>
-            <${antd.Button} type="primary" onClick=${openAddMember}>新增标的<//>
-          <//>
+          <div style=${{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap", marginBottom: 12 }}>
+            <${antd.Space} wrap>
+              <${antd.Input}
+                placeholder="标的 / 名称"
+                value=${keyword}
+                onChange=${function (event) { setKeyword(event.target.value); }}
+                onPressEnter=${search}
+                allowClear
+                style=${{ width: 220 }}
+              />
+              <${antd.Button} onClick=${search}>查询<//>
+              <${antd.Button} onClick=${resetSearch}>重置<//>
+            <//>
+            <${antd.Button} type="primary" style=${{ marginLeft: "auto" }} onClick=${openAddMember}>新增标的<//>
+          </div>
           <${antd.Table}
             rowKey=${function (row) { return row.market + ":" + row.symbol; }}
             size="middle"
@@ -316,11 +381,16 @@
             scroll=${{ x: 1000 }}
             pagination=${{
               current: page,
-              pageSize: 20,
+              pageSize: pageSize,
               total: memberData.total || 0,
-              onChange: function (nextPage) {
-                setPage(nextPage);
-                loadMembers(nextPage, keyword);
+              showSizeChanger: true,
+              onChange: function (nextPage, nextSize) {
+                const size = nextSize || pageSize;
+                // 切换每页条数时回到第一页，避免落在越界/跳转后的页码上
+                const targetPage = size !== pageSize ? 1 : nextPage;
+                setPageSize(size);
+                setPage(targetPage);
+                loadMembers(targetPage, keyword, size);
               },
             }}
           />
@@ -329,7 +399,7 @@
         <${antd.Modal}
           title=${memberModal ? (memberModal.mode === "edit" ? "编辑标的" : "新增标的") : "标的"}
           open=${!!memberModal}
-          onCancel=${function () { setMemberModal(null); }}
+          onCancel=${function () { setMemberModal(null); resetSymbolSearch(); }}
           onOk=${saveMember}
           confirmLoading=${memberSaving}
           okText="保存"
@@ -344,9 +414,19 @@
               label="标的"
               name="symbol"
               rules=${[{ required: true, message: "请输入标的" }]}
-              extra="A股 600519.SH / 港股 00700.HK / 美股 AAPL"
+              extra=${!!memberModal && memberModal.mode === "edit"
+                ? "编辑不可修改标的"
+                : "输入代码或名称搜索；也可直接手工输入，如 600519.SH"}
             >
-              <${antd.Input} placeholder="600519.SH" disabled=${!!memberModal && memberModal.mode === "edit"} />
+              ${!!memberModal && memberModal.mode === "edit"
+                ? html`<${antd.Input} placeholder="600519.SH" disabled />`
+                : html`<${antd.AutoComplete}
+                    options=${symbolOptions}
+                    onSearch=${onSymbolSearch}
+                    placeholder="输入代码或名称搜索，如 600519"
+                    notFoundContent=${symbolSearching ? "搜索中..." : "输入关键字搜索"}
+                    allowClear
+                  />`}
             <//>
             <${antd.Form.Item} label="说明" name="reason">
               <${antd.Input} placeholder="可选，例如：手动维护" />

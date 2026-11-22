@@ -109,7 +109,9 @@ def kill_task(task_id: str, request: Request):
     ctx = get_ctx(request)
     ctx.tasks.kill(task_id)
     ctx.audit.write("task.kill", task_id)
-    return ok({"task_id": task_id, "status": "STOPPING"})
+    # RUNNING 任务经协作式取消会进入 STOPPING，PENDING 任务则直接是 KILLED；
+    # 回读真实状态，避免前端拿到与后续 SSE/详情不一致的硬编码值。
+    return ok({"task_id": task_id, "status": ctx.tasks.get(task_id)["status"]})
 
 
 @router.post("/{task_id}/retry", status_code=202)

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import time
+import json
 from types import SimpleNamespace
 
 from fastapi import FastAPI
@@ -39,16 +39,6 @@ def make_client(tmp_path):
         data=data, executors=registry, audit=AuditService(db),
     )
     return TestClient(app), center, db
-
-
-def _wait_status(client, center, task_id, status="SUCCESS", timeout=5.0):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        record = center.get(task_id)
-        if record["status"] in (status, "FAILED", "KILLED"):
-            return record
-        time.sleep(0.02)
-    raise AssertionError(f"task {task_id} not finished: {center.get(task_id)}")
 
 
 def test_list_executors_for_cn_a(tmp_path):
@@ -98,7 +88,13 @@ def test_post_tasks_valid_submission(tmp_path):
     assert record["task_type"] == "bars.range"
     assert record["executor"] == "tushare.bars.range"
     assert record["market"] == "CN_A"
-    assert record["params"].find("2025-01-01") > 0
+    params = json.loads(record["params"])
+    assert params["start"] == "2025-01-01"
+    assert params["end"] == "2025-01-31"
+    # DataService.submit 按约定注入执行器边界字段
+    assert params["task_type"] == "bars.range"
+    assert params["executor"] == "tushare.bars.range"
+    assert params["market"] == "CN_A"
     assert db.scalar("SELECT COUNT(*) FROM audit_log WHERE action='executor.submit'") == 1
 
 

@@ -129,11 +129,18 @@ class Fetcher:
             # 全复用（整窗口已 applied）：增量水位仍应推进到窗口最后开市日；
             # 但指定标的的部分抓取不推进整市场水位（其余白名单成员这段历史仍需覆盖）
             watermark_advanced = False
+            density_ok = True
             if mode == "incremental" and not explicit and dates:
-                self.repo.set_sync_state(market, dates[-1], status="ok")
-                watermark_advanced = True
+                density_ok = self._watermark_density_ok(ctx, market, start, end, dates)
+                if density_ok:
+                    self.repo.set_sync_state(market, dates[-1], status="ok")
+                    watermark_advanced = True
             ctx.progress(100, "完成", f"无需抓取（复用 {reused_days} 天）")
-            return self._result(start, end, market, mode, 0, 0, 0, 0, 0, 0, reused_days, [], [], watermark_advanced, started)
+            return self._result(
+                start, end, market, mode, 0, 0, 0, 0, 0, 0, reused_days, [], [],
+                watermark_advanced, started,
+                message=None if density_ok else "日历疑似空洞，水位未推进，请检查交易日历后重跑",
+            )
 
         batch_id = ctx.task_id
         pending_units: list[tuple[Any, str]] = []
@@ -195,11 +202,15 @@ class Fetcher:
             )
 
         watermark_advanced = False
+        density_ok = True
         if mode == "incremental" and not explicit and not failed_units and dates:
             # 推进到规划窗口最后一个开市日（含重跑复用的日期）；
-            # 指定标的的部分抓取不推进整市场水位
-            self.repo.set_sync_state(market, dates[-1], status="ok")
-            watermark_advanced = True
+            # 指定标的的部分抓取不推进整市场水位。
+            # 密度守卫兜底：日历有洞时清单本身不完整，数据照常提交但水位不推进。
+            density_ok = self._watermark_density_ok(ctx, market, start, end, dates)
+            if density_ok:
+                self.repo.set_sync_state(market, dates[-1], status="ok")
+                watermark_advanced = True
 
         ctx.progress(100, "完成", f"完成 {done}，失败 {failed}，提交 {committed} 个单元")
         failed_symbols = (
@@ -209,11 +220,36 @@ class Fetcher:
         return self._result(
             start, end, market, mode, done, failed, rows_daily, rows_adj, filtered,
             committed, reused_days, failed_units, failed_symbols, watermark_advanced, started,
+            message=None if density_ok else "日历疑似空洞，水位未推进，请检查交易日历后重跑",
         )
+
+    def _watermark_density_ok(self, ctx, market: str, start: str, end: str, dates: list[str]) -> bool:
+        """清单密度 sanity：跨年窗口内交易日数不应低于 150/年。
+
+        用 dates 自身首尾（实际清单跨度）而非规划 start/end：增量的规划起点会回退到
+        data.start_date（2010-01-01），用它算跨度会把正常短清单误判成空洞。
+        span < 1 年（日常增量）直接放行；三大市场常年 200+/年，150 为保守下限。
+        """
+        if len(dates) < 2:
+            return True
+        span_days = (date.fromisoformat(dates[-1]) - date.fromisoformat(dates[0])).days
+        span_years = span_days / 365.25
+        if span_years < 1:
+            return True
+        lower = span_years * 150
+        if len(dates) >= lower:
+            return True
+        ctx.log(
+            "ERROR",
+            f"日历疑似空洞：{market} {dates[0]}~{dates[-1]} 跨度 {span_years:.1f} 年"
+            f"仅 {len(dates)} 个交易日（下限 {lower:.0f}），水位不推进",
+        )
+        return False
 
     def _result(
         self, start, end, market, mode, done, failed, rows_daily, rows_adj, filtered,
         committed, reused_days, failed_units, failed_symbols, watermark_advanced, started,
+        message: str | None = None,
     ) -> dict:
         result = {
             "market": market,
@@ -235,7 +271,9 @@ class Fetcher:
         if failed_symbols:
             # 部分标的失败（如 akshare 单标的接口异常）：任务详情可见，缺失需 range/repair 补缺
             result["failed_symbols"] = failed_symbols
-        if not failed_units:
+        if message is not None:
+            result["message"] = message
+        elif not failed_units:
             result["message"] = "抓取完成"
         return result
 
@@ -338,7 +376,7 @@ class Fetcher:
             batch_id=batch_id, task_id=ctx.task_id, task_type=task_type,
             executor=executor_name, source=self.source.name,
             market=market, dataset=DATASET_BARS, unit_key=trade_date, kind=KIND_BARS,
-            df=daily_mapped, params_snapshot={"mode": "bars"},
+            df=daily_mapped, params_snapshot={"mode": "bars"}, target_symbols=codes,
         )
         errors = self.staging.validate_unit(
             bars_csv, market=market, kind=KIND_BARS,
@@ -390,7 +428,7 @@ class Fetcher:
             batch_id=batch_id, task_id=ctx.task_id, task_type=task_type,
             executor=executor_name, source=self.source.name,
             market=market, dataset=DATASET_BARS, unit_key=trade_date, kind=KIND_ADJ,
-            df=adj_df, params_snapshot={"mode": "bars"},
+            df=adj_df, params_snapshot={"mode": "bars"}, target_symbols=codes,
         )
         errors = self.staging.validate_unit(
             adj_csv, market=market, kind=KIND_ADJ,
@@ -433,44 +471,92 @@ class Fetcher:
     # ======================================================================
     # 准备
     # ======================================================================
+    def _calendar_missing_windows(self, market: str, start: str, end: str) -> list[tuple[str, str]]:
+        """请求窗口内日历的缺失区间（极大连续段）。
+
+        dense 源（trade_cal 返回全自然日）：按“某自然日无行”判缺，窗口首尾之外的
+        已有日历不参与判断；sparse 源（akshare 只返回开市日）：按相邻开市日间隔
+        > MAX_CAL_GAP_DAYS 判洞，周末/节假日属正常形态。
+        """
+        start_d = date.fromisoformat(start)
+        end_d = date.fromisoformat(end)
+        if getattr(self.source, "calendar_dense", False):
+            rows = self.db.query(
+                "SELECT cal_date FROM trade_calendar WHERE market=? AND cal_date BETWEEN ? AND ?",
+                (market, start, end),
+            )
+            covered = {str(r["cal_date"]) for r in rows}
+            windows: list[tuple[str, str]] = []
+            hole_start: date | None = None
+            cursor = start_d
+            while cursor <= end_d:
+                if cursor.isoformat() in covered:
+                    if hole_start is not None:
+                        windows.append((hole_start.isoformat(), (cursor - timedelta(days=1)).isoformat()))
+                        hole_start = None
+                elif hole_start is None:
+                    hole_start = cursor
+                cursor += timedelta(days=1)
+            if hole_start is not None:
+                windows.append((hole_start.isoformat(), end))
+            return windows
+
+        # sparse 源：只用开市日判洞；表全空时整窗缺失，单日/短窗口不误报。
+        open_dates = self.repo.open_dates(market, start, end)
+        if len(open_dates) < 2:
+            has_any = self.db.scalar("SELECT COUNT(*) FROM trade_calendar WHERE market=?", (market,), 0)
+            return [(start, end)] if not has_any and not open_dates else []
+
+        windows = []
+        for left, right in zip(open_dates, open_dates[1:]):
+            l = date.fromisoformat(left)
+            r = date.fromisoformat(right)
+            if (r - l).days > MAX_CAL_GAP_DAYS:
+                windows.append(((l + timedelta(days=1)).isoformat(), (r - timedelta(days=1)).isoformat()))
+        return windows
+
     def _ensure_calendar(self, ctx, market: str, start: str, end: str) -> None:
-        min_date = self.db.scalar("SELECT MIN(cal_date) FROM trade_calendar WHERE market=?", (market,))
-        max_date = self.db.scalar("SELECT MAX(cal_date) FROM trade_calendar WHERE market=?", (market,))
-        if min_date and max_date and str(min_date) <= start and str(max_date) >= end:
-            # 覆盖检查通过不代表中间完整：源侧停更/人为删行会留下首尾覆盖的大空洞。
-            # 仅抓可检测的大间隔（>31 自然日），小空洞靠质量扫描兜底。
-            gap = self._max_calendar_gap(market, start, end)
-            if gap > MAX_CAL_GAP_DAYS:
-                ctx.log(
-                    "WARN",
-                    f"交易日历疑似空洞：{market} {start} ~ {end} 相邻开市日最大间隔 {gap} 天"
-                    f"（阈值 {MAX_CAL_GAP_DAYS} 天），重拉整窗补齐",
-                )
-                self._fetch_calendar(ctx, market, start, end)
+        """统一按缺失区间补拉日历：已覆盖段永不重复请求，任何分支都无检测绕过。"""
+        windows = self._calendar_missing_windows(market, start, end)
+        if not windows:
             return
+        for window_start, window_end in windows:
+            ctx.log("INFO", f"补齐交易日历：{market} {window_start} ~ {window_end}")
+            self._fetch_calendar(ctx, market, window_start, window_end)
 
-        fetch_start = start
-        fetch_end = end
-        if min_date and str(min_date) <= start and max_date and str(max_date) < end:
-            fetch_start = (date.fromisoformat(str(max_date)) + timedelta(days=1)).isoformat()
-        if max_date and str(max_date) >= end:
-            fetch_end = end
-
-        self._fetch_calendar(ctx, market, fetch_start, fetch_end)
-
-    def _max_calendar_gap(self, market: str, start: str, end: str) -> int:
-        """窗口内相邻开市日的最大自然日间隔；不足两个开市日视为无空洞。"""
-        days = [date.fromisoformat(d) for d in self.repo.open_dates(market, start, end)]
-        if len(days) < 2:
-            return 0
-        return max((right - left).days for left, right in zip(days, days[1:]))
+    @staticmethod
+    def _calendar_chunks(start: str, end: str, years: int) -> list[tuple[str, str]]:
+        """按自然年切窗，与 tushare.get_calendar 的分段口径一致。"""
+        cursor = date.fromisoformat(start)
+        last = date.fromisoformat(end)
+        chunks: list[tuple[str, str]] = []
+        while cursor <= last:
+            chunk_end = min(date(cursor.year + years - 1, 12, 31), last)
+            chunks.append((cursor.isoformat(), chunk_end.isoformat()))
+            cursor = chunk_end + timedelta(days=1)
+        return chunks
 
     def _fetch_calendar(self, ctx, market: str, fetch_start: str, fetch_end: str) -> None:
         ctx.log("INFO", f"更新交易日历：{market} {fetch_start} ~ {fetch_end}")
-        try:
-            df = self.source.get_calendar(market, fetch_start, fetch_end)
-        except FatalDataSourceError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            raise DataSourceError(f"交易日历获取失败：{exc}") from exc
-        self.repo.upsert_calendar(market, df.to_dict("records"))
+        # tushare 的 trade_cal 单次最多 6000 行（约 10 年），且低积分账号可能 1 次/小时；
+        # 按段抓取并在每段成功后立即落库，后续段失败时已完成的段不会丢失，
+        # 下一次任务由 _calendar_missing_windows 算出剩余缺失段（饥饿修复）。
+        chunk_years = getattr(self.source, "calendar_chunk_years", None)
+        windows = (
+            self._calendar_chunks(fetch_start, fetch_end, chunk_years)
+            if chunk_years else [(fetch_start, fetch_end)]
+        )
+        for index, (window_start, window_end) in enumerate(windows, 1):
+            try:
+                df = self.source.get_calendar(market, window_start, window_end)
+            except FatalDataSourceError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                raise DataSourceError(f"交易日历获取失败：{exc}") from exc
+            rows = self.repo.upsert_calendar(market, df.to_dict("records"))
+            if len(windows) > 1:
+                ctx.log(
+                    "INFO",
+                    f"交易日历分段入库：{market} {window_start} ~ {window_end}，"
+                    f"{rows} 行（{index}/{len(windows)}）",
+                )

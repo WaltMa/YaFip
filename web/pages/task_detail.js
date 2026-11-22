@@ -102,7 +102,8 @@
           </div>
           <${antd.Progress}
             percent=${Math.round(Number(record.progress || 0))}
-            status=${record.status === "FAILED" ? "exception" : record.status === "SUCCESS" ? "success" : "active"}
+            status=${record.status === "FAILED" ? "exception" : record.status === "SUCCESS" ? "success" : record.status === "KILLED" ? "normal" : "active"}
+            strokeColor=${record.status === "KILLED" ? "#FA8C16" : undefined}
           />
           <${antd.Steps}
             style=${{ marginTop: 20 }}

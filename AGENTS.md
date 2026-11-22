@@ -16,6 +16,7 @@
   - 或 `uv run python -m yafip.server`；启停工具 `python -m yafip.cli start|stop|restart`。
 - 默认端口 8203（`YAFIP_PORT` / 界面「系统设置」可改），页面 `http://127.0.0.1:8203`。
 - 改动交付前必跑：`uv run pytest` + `node tests/frontend_smoke.js`。
+- 单测行覆盖率：每次提交代码**强烈建议 ≥80%**，不强制；测量 `uv run --with pytest-cov pytest --cov=yafip --cov-report=term-missing`（pytest-cov 非项目依赖，用临时依赖注入）。
 
 ## 3. 目录地图
 

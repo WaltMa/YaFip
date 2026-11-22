@@ -215,26 +215,29 @@ def test_recover_marks_pending_as_failed(tmp_path):
 
 
 def test_shutdown_leaves_no_pending(tmp_path):
-    import time
+    import threading
 
+    started = threading.Event()
+    release = threading.Event()
     db = make_db(tmp_path)
     center = TaskCenter(db, SSEBroker(), max_workers=2)
 
     def slow(ctx, params):
-        for _ in range(200):
-            ctx.checkpoint()
-            time.sleep(0.01)
+        started.set()  # 明确通知已进入 RUNNING，消除超时后空转通过
+        release.wait(10)
         return {}
 
     center.register("slow", slow)
     task_id = center.submit(_mk_spec("slow", "demo-shutdown"))
-    deadline = time.time() + 5.0
-    while time.time() < deadline and center.get(task_id)["status"] != "RUNNING":
-        time.sleep(0.02)
+    assert started.wait(5), "任务必须真正进入 RUNNING，否则前置条件不成立"
+    assert center.get(task_id)["status"] == "RUNNING"
+
     center.shutdown(wait_timeout=0.0)
     record = center.get(task_id)
     # 修复前：RUNNING 任务留在 RUNNING（非终态），进程退出后永远占着 lock_key
-    assert record["status"] in ("FAILED", "KILLED", "SUCCESS")
+    assert record["status"] == "FAILED", record["status"]
+    release.set()  # 让被中断的 handler 线程退出，避免拖慢后续用例
+    db.close_all()
 
 
 # ======================================================================

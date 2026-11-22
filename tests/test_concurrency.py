@@ -79,6 +79,14 @@ def test_waiting_task_can_be_killed(tmp_path):
     config.set_many({"task.max_concurrency": "1"})
     center = TaskCenter(db, SSEBroker(), config=config)
     release = threading.Event()
+    pumped = threading.Event()
+    original_pump = center._pump_waiting
+
+    def pumping():
+        original_pump()
+        pumped.set()
+
+    center._pump_waiting = pumping
 
     def hold(ctx, params):
         release.wait(10)
@@ -97,7 +105,7 @@ def test_waiting_task_can_be_killed(tmp_path):
 
     release.set()
     wait_for(center, first, {"SUCCESS"})
-    # 释放槽位后不复活已杀死的排队任务
-    time.sleep(0.2)
+    # 等排队泵确定性跑过一次，再断言被杀任务未复活（替代裸 sleep）
+    assert pumped.wait(5), "槽位释放后排队泵应已运行"
     assert center.get(second)["status"] == "KILLED"
     assert center.active_count() == 0

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import threading
 import time
 
 import pytest
 
 from conftest import make_db
 
+from yafip.config import ConfigService
 from yafip.core import task_center as tc
 from yafip.core.sse import SSEBroker
 from yafip.core.task_center import TaskCenter, TaskConflict, TaskSpec
@@ -91,26 +93,33 @@ def test_kill_running_task_is_cooperative(tmp_path):
 
 
 def test_kill_pending_task(tmp_path):
-    db, center = make_center(tmp_path)
+    """并发上限下的排队任务被杀后不复活：不再依赖无断言的 else 分支。"""
+    db = make_db(tmp_path)
+    config = ConfigService(db)
+    config.set_many({"task.max_concurrency": "1"})
+    center = TaskCenter(db, SSEBroker(), config=config)
+    release = threading.Event()
 
-    def slow(ctx, params):
-        time.sleep(0.5)
+    def hold(ctx, params):
+        release.wait(10)  # 占住唯一槽位，让后续任务必定进入 PENDING
         return {}
 
-    center.register("slow", slow)
-    ids = [
-        center.submit(spec("slow", lock_key="demo-%s" % index))
-        for index in range(2)
-    ]
-    pending = center.submit(spec("slow", task_type="demo2", lock_key="demo2"))
-    record = center.get(pending)
-    if record["status"] == "PENDING":
-        center.kill(pending)
-        assert center.get(pending)["status"] == "KILLED"
-    else:
-        center.kill(pending)
-    for task_id in ids + [pending]:
-        wait_for(center, task_id, {"SUCCESS", "KILLED"}, timeout=5.0)
+    center.register("hold", hold)
+    center.register("quick", lambda ctx, params: {"ok": True})
+
+    running = center.submit(spec("hold", lock_key="demo-running"))
+    wait_for(center, running, {"RUNNING"})
+    pending = center.submit(spec("quick", task_type="demo2", lock_key="demo2"))
+    assert center.get(pending)["status"] == "PENDING", "并发上限未生效，无法验证排队任务被杀"
+
+    center.kill(pending)
+    assert center.get(pending)["status"] == "KILLED"
+
+    release.set()
+    wait_for(center, running, {"SUCCESS"})
+    # 槽位释放后排队泵不能复活已杀任务
+    assert center.get(pending)["status"] == "KILLED"
+    assert center.active_count() == 0
 
 
 def test_recover_marks_running_as_failed(tmp_path):
@@ -192,3 +201,48 @@ def test_active_count_and_kill_all(tmp_path):
     assert center.kill_all() == 1
     wait_for(center, task_id, {"KILLED"}, timeout=5.0)
     assert center.active_count() == 0
+
+
+def test_success_hook_only_on_real_success(tmp_path):
+    """成功回调只在状态守卫 UPDATE 生效时触发：失败/竞态不得清理。"""
+    db = make_db(tmp_path)
+    calls: list[str] = []
+    center = TaskCenter(db, SSEBroker(), max_workers=2,
+                        success_hooks=[lambda tid: calls.append(tid)])
+
+    def ok(ctx, params):
+        return {}
+
+    def boom(ctx, params):
+        raise RuntimeError("fail")
+
+    center.register("ok", ok)
+    center.register("boom", boom)
+    ok_id = center.submit(spec("ok"))
+    wait_for(center, ok_id, {"SUCCESS"})
+    assert calls == [ok_id]
+
+    fail_id = center.submit(spec("boom"))
+    wait_for(center, fail_id, {"FAILED"})
+    assert calls == [ok_id]  # 失败不触发
+
+    # 竞态模拟：任务已被置 KILLED，迟到的 SUCCESS 不应触发回调
+    center._finish("ghost", "SUCCESS", result={})
+    assert calls == [ok_id]
+
+
+def test_success_hook_exception_does_not_fail_task(tmp_path):
+    """清理回调抛异常时任务仍为 SUCCESS，且记录 WARN。"""
+    db = make_db(tmp_path)
+
+    def bad_hook(tid):
+        raise RuntimeError("cleanup broken")
+
+    center = TaskCenter(db, SSEBroker(), max_workers=2, success_hooks=[bad_hook])
+    center.register("ok", lambda ctx, params: {})
+    task_id = center.submit(spec("ok"))
+    wait_for(center, task_id, {"SUCCESS"})
+    warns = [r for r in db.query(
+        "SELECT message FROM task_log WHERE task_id=? AND level='WARN'", (task_id,)
+    )]
+    assert any("cleanup broken" in r["message"] for r in warns)

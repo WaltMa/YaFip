@@ -41,17 +41,17 @@ def test_real_calendar_small_range():
 def test_real_daily_one_date():
     source = _source()
     df = source.get_daily("CN_A", "2026-11-13")
-    if df is not None and not df.empty:
-        assert "ts_code" in df.columns
-        assert "close" in df.columns
+    assert df is not None and not df.empty, "真实接口返回空数据必须 FAIL，不允许静默通过"
+    assert "ts_code" in df.columns
+    assert "close" in df.columns
 
 
 @pytest.mark.slow
 def test_real_adj_factor_one_date():
     source = _source()
     df = source.get_adj_factor("CN_A", "2026-11-13")
-    if df is not None and not df.empty:
-        assert "adj_factor" in df.columns
+    assert df is not None and not df.empty, "真实接口返回空数据必须 FAIL，不允许静默通过"
+    assert "adj_factor" in df.columns
 
 
 @pytest.mark.slow
@@ -64,7 +64,7 @@ def test_real_stock_list():
 
 @pytest.mark.slow
 def test_real_meta_chain_via_handlers(tmp_path):
-    """端到端链路（离线可测部分）：meta.sync_all → instrument + metric 落库。"""
+    """真实接口端到端链路（需 token + 网络，slow）：meta.sync_all → instrument + metric 落库。"""
     from conftest import FakeContext
     from yafip.config import ConfigService
     from yafip.core.audit import AuditService
@@ -96,6 +96,6 @@ def test_real_meta_chain_via_handlers(tmp_path):
         "SELECT * FROM instrument_metric WHERE market=? AND metric_key='total_mv' LIMIT 1",
         (MARKET_CN_A,),
     )
-    if metric is not None:
-        assert metric["unit"] == "万元"
+    assert metric is not None, "元数据端到端链路应有 total_mv 落库，不允许静默通过"
+    assert metric["unit"] == "万元"
     db.close_all()

@@ -79,6 +79,12 @@ class StagingStore:
     def _checksum(text: str) -> str:
         return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
 
+    @classmethod
+    def _symbols_fingerprint(cls, symbols: Any) -> str:
+        """标的集合指纹：复用过滤只需全等比较，不必把 1480 个代码写进每个单元。"""
+        ordered = sorted({str(s) for s in (symbols or [])})
+        return cls._checksum("\n".join(ordered))
+
     # ------------------------------------------------------------------
     # 写单元
     # ------------------------------------------------------------------
@@ -97,6 +103,7 @@ class StagingStore:
         df: pd.DataFrame,
         params_snapshot: dict[str, Any],
         columns: list[str] | None = None,
+        target_symbols: Any = None,
     ) -> Path:
         """写单元 CSV + 登记 manifest；返回 CSV 路径。"""
         batch_dir = self._batch_dir(dataset, market, batch_id)
@@ -120,7 +127,12 @@ class StagingStore:
                 "created_at": now_iso(),
                 "units": {},
             }
-        # 单元标的集合：复用过滤用（与当前任务的目标集合做全等比较，防止串任务）
+            # 批次目标标的集合（任务输入），用于重跑复用时与当前白名单做全等比较。
+            # 单元内的 symbols_hash 是「当日实际有数据的标的」，两者不可混用。
+            if target_symbols is not None:
+                manifest["target_symbols_hash"] = self._symbols_fingerprint(target_symbols)
+        # 单元标的集合只存指纹（全等比较即可）；旧版 manifest 的完整 symbols 列表
+        # 会让每个单元多出约 15KB，随单元数增长导致每次状态更新重写几十 MB。
         symbols = sorted({str(s) for s in df["symbol"].dropna().unique()}) if "symbol" in df.columns else []
         manifest["units"][csv_path.name] = {
             "unit_key": unit_key,
@@ -128,7 +140,8 @@ class StagingStore:
             "rows": int(len(df)),
             "columns": cols,
             "checksum": checksum,
-            "symbols": symbols,
+            "symbols_hash": self._symbols_fingerprint(symbols),
+            "symbol_count": len(symbols),
             "status": CREATED,
             "error": None,
         }
@@ -145,7 +158,8 @@ class StagingStore:
     def _save_manifest(self, dataset: str, market: str, batch_id: str, manifest: dict) -> None:
         path = self._manifest_path(dataset, market, batch_id)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        # 状态更新会频繁整体重写：紧凑 JSON 避免 indent 放大体积（旧版 24MB → 约 0.3MB）
+        path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
 
     def _sync_batch_table(self, batch_id: str, manifest: dict) -> None:
         total = sum(u["rows"] for u in manifest["units"].values())
@@ -153,8 +167,17 @@ class StagingStore:
         status = APPLIED if statuses == {APPLIED} else FAILED if FAILED in statuses else (
             VALIDATED if statuses == {VALIDATED} else CREATED
         )
-        # manifest 指纹：随状态/内容变化，不再恒为空串
-        checksum = self._checksum(json.dumps(manifest, sort_keys=True))
+        # manifest 指纹：只摘要元数据 + 单元状态/校验和，避免对完整 units 反复序列化
+        fingerprint = {
+            "batch_id": manifest.get("batch_id"),
+            "task_type": manifest.get("task_type"),
+            "executor": manifest.get("executor"),
+            "units": sorted(
+                (name, u.get("status"), u.get("checksum"))
+                for name, u in manifest["units"].items()
+            ),
+        }
+        checksum = self._checksum(json.dumps(fingerprint, sort_keys=True, ensure_ascii=False))
         self.db.execute(
             """
             INSERT INTO staging_batch(
@@ -419,13 +442,26 @@ class StagingStore:
                 continue
             if executor is not None and manifest.get("executor") != executor:
                 continue
+            expected_symbols_hash = (
+                self._symbols_fingerprint(symbols) if symbols is not None else None
+            )
+            batch_symbols_hash = manifest.get("target_symbols_hash")
+            if expected_symbols_hash is not None and batch_symbols_hash is not None:
+                if batch_symbols_hash != expected_symbols_hash:
+                    continue
             for file_name, unit in manifest.get("units", {}).items():
                 if unit["status"] not in (VALIDATED, APPLIED):
                     continue
                 if kinds and unit["kind"] not in kinds:
                     continue
-                if symbols is not None and set(unit.get("symbols") or []) != symbols:
-                    continue
+                # 新批次用批次级 target_symbols_hash 比对；旧批次没有该字段时
+                # 退回单元级比对（兼容旧 manifest 的完整 symbols 列表/指纹）。
+                if expected_symbols_hash is not None and batch_symbols_hash is None:
+                    actual = unit.get("symbols_hash")
+                    if actual is None:
+                        actual = self._symbols_fingerprint(unit.get("symbols") or [])
+                    if actual != expected_symbols_hash:
+                        continue
                 path = batch_dir / file_name
                 if not path.exists():
                     continue
@@ -447,6 +483,19 @@ class StagingStore:
         """目录与 staging_batch 登记行同批删除，避免只增不减的孤儿行。"""
         shutil.rmtree(batch_dir, ignore_errors=True)
         self.db.execute("DELETE FROM staging_batch WHERE batch_id=?", (batch_dir.name,))
+
+    def cleanup_succeeded(self, retention_days: int = 30) -> int:
+        """任务成功后自动清理：读取当前水位，按保留策略删除已完成的过程文件。
+
+        只删 cleanup() 判定可清理的批次——incremental applied 未过水位、validated
+        待复用、created/failed 未过期的都保留（I-10 / I-12）。由 TaskCenter 的
+        success hook 调用，失败/杀死的任务不触发，断点续传不受影响。
+        """
+        watermarks = {
+            str(row["market"]): row["last_trade_date"]
+            for row in self.db.query("SELECT market, last_trade_date FROM sync_state")
+        }
+        return self.cleanup(retention_days, watermarks)
 
     def cleanup(
         self,

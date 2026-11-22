@@ -82,6 +82,13 @@ def ensure_columns(df: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
 
 class DataSource(ABC):
     name: str = "base"
+    # 单次 get_calendar 最多覆盖多少年；None 表示该源可一次取全窗。
+    # tushare 的 trade_cal 单次最多 6000 行，需按 10 年分段；
+    # fetcher 据此在每段成功后立即落库，避免限频时整窗进度丢失。
+    calendar_chunk_years: int | None = None
+    # 日历是否覆盖全部自然日（含休市日）。True → 缺失按“无行”判定；
+    # False → 只按相邻开市日的大间隔判洞（周末/节假日属正常形态）。
+    calendar_dense: bool = False
 
     @abstractmethod
     def get_stock_list(self, market: str) -> pd.DataFrame: ...

@@ -101,19 +101,29 @@ def test_init_schema_accepts_current_version_db(tmp_path):
 
 
 def test_apply_migrations_idempotent(tmp_path):
+    """真正触发一次迁移后再验证幂等（此前只跑 current=10，applied==0 是恒真断言）。"""
     db = Database(tmp_path / "data" / "yafip.db")
     try:
         db.init_schema()
-        applied = apply_migrations(db, 10)
-        assert applied == 0
-        # 重复应用不抛异常
-        apply_migrations(db, 10)
+        # 模拟版本号落后的异常路径，使 v10 迁移真的执行
+        db.execute("PRAGMA user_version = 9")
+        assert db.scalar("PRAGMA user_version") == 9
+
+        applied = apply_migrations(db, 9)
+        assert applied == 1, "版本落后时应应用 v10 迁移"
+        assert db.scalar("PRAGMA user_version") == 10, "迁移后版本应推进到 10"
+
+        assert apply_migrations(db, 10) == 0, "版本已最新时不应重复应用"
         assert db.scalar("PRAGMA user_version") == 10
     finally:
         db.close_all()
 
 
 def test_migrations_registry_sorted_and_unique(tmp_path):
+    assert MIGRATIONS, "迁移注册表不应为空"
     versions = [v for v, _name, _fn in MIGRATIONS]
     assert versions == sorted(versions)
     assert len(versions) == len(set(versions))
+    names = [name for _v, name, _fn in MIGRATIONS]
+    assert len(names) == len(set(names)), "迁移名称不得重复"
+    assert all(callable(fn) for _v, _name, fn in MIGRATIONS)

@@ -6,7 +6,7 @@ import pytest
 from conftest import FakeContext, FakeSource, make_db, seed_calendar
 
 from yafip.config import ConfigService
-from yafip.data.base import ADJ_COLUMNS, CALENDAR_COLUMNS, DAILY_COLUMNS
+from yafip.data.base import ADJ_COLUMNS, CALENDAR_COLUMNS, DAILY_COLUMNS, DataSourceError
 from yafip.data.fetcher import Fetcher
 from yafip.data.market import MARKET_CN_A
 from yafip.data.repository import Repository
@@ -479,33 +479,32 @@ def test_adj_missing_keeps_qfq_hfq_rows(tmp_path):
         db.close_all()
 
 
-def test_a10_qfq_query_plan_materializes_anchor(tmp_path):
+def test_a10_qfq_query_plan_materializes_anchor(tmp_path, monkeypatch):
+    """前复权查询必须由生产 SQL 生成可物化的 anchor CTE，不退化成因子表全表扫描。
+
+    直接从 Repository.daily_query 拦截真实执行的 SQL 再做 EXPLAIN，
+    避免测试内联手写 SQL 与生产实现不一致导致恒过。
+    """
     db = make_db(tmp_path)
     repo = Repository(db)
     code = _seed_three_day_sample(repo)
-    sql = """
-    WITH anchor AS (
-        SELECT adj_factor AS f
-        FROM bar_adj_factor
-        WHERE market = ? AND symbol = ?
-        ORDER BY trade_date DESC LIMIT 1
-    )
-    SELECT d.trade_date, d.close * a.adj_factor / anchor.f AS close
-    FROM bar_daily d
-    JOIN bar_adj_factor a
-      ON a.market = d.market AND a.symbol = d.symbol AND a.trade_date = d.trade_date
-    CROSS JOIN anchor
-    WHERE d.market = ? AND d.symbol = ? AND d.trade_date BETWEEN ? AND ?
-    ORDER BY d.trade_date LIMIT ?
-    """
+    captured: dict = {}
+    original_query = db.query
+
+    def capture(sql, params=()):
+        captured["sql"] = sql
+        captured["params"] = tuple(params)
+        return original_query(sql, params)
+
+    monkeypatch.setattr(db, "query", capture)
     try:
-        plan = db.query(
-            "EXPLAIN QUERY PLAN " + sql,
-            (MARKET, code, MARKET, code, "2020-01-01", "2020-01-31", 5000),
-        )
+        rows = repo.daily_query(MARKET, code, "2020-01-01", "2020-01-31", price_type="qfq")
+        assert rows, "前复权查询应有样例数据返回，否则捕获不到真实 SQL"
+        assert "WITH anchor AS" in captured["sql"], "捕获的必须是复权 CTE 生产 SQL"
+        plan = original_query("EXPLAIN QUERY PLAN " + captured["sql"], captured["params"])
         text = " ".join(str(dict(r).get("detail") or "") for r in plan)
-        assert "MATERIALIZE" in text and "anchor" in text
-        assert "SCAN bar_adj_factor" not in text
+        assert "MATERIALIZE" in text and "anchor" in text, text
+        assert "SCAN bar_adj_factor" not in text, text
     finally:
         db.close_all()
 
@@ -595,8 +594,8 @@ class CountingCalendarSource(FakeSource):
         )
 
 
-def test_calendar_hole_refetches_full_window(tmp_path):
-    """首尾覆盖但中间大段缺失（1/2 → 3/1，58 天）→ 整窗重拉并补齐。"""
+def test_calendar_hole_refetches_only_missing_window(tmp_path):
+    """首尾覆盖但中间大段缺失（1/2 → 3/1，58 天）→ 只重拉洞段，不重抓已覆盖首尾。"""
     db, config, repo, whitelist, fetcher = build(tmp_path)
     db.execute("DELETE FROM trade_calendar WHERE market=?", (MARKET,))
     seed_calendar(db, MARKET, ["2025-01-02", "2025-03-01"])
@@ -607,9 +606,9 @@ def test_calendar_hole_refetches_full_window(tmp_path):
     ctx = FakeContext("cal-gap")
     fetcher._ensure_calendar(ctx, MARKET, "2025-01-02", "2025-03-01")
 
-    assert source.calendar_calls == [(MARKET, "2025-01-02", "2025-03-01")]
+    assert source.calendar_calls == [(MARKET, "2025-01-03", "2025-02-28")]
     assert repo.open_dates(MARKET, "2025-01-02", "2025-03-01") == source.calendar_dates
-    assert any("空洞" in message for _level, message in ctx.logs)
+    assert any("补齐交易日历" in message for _level, message in ctx.logs)
 
 
 def test_dense_calendar_does_not_refetch(tmp_path):
@@ -625,3 +624,245 @@ def test_dense_calendar_does_not_refetch(tmp_path):
 
     assert source.calendar_calls == []
     assert repo.open_dates(MARKET, "2025-01-01", "2025-02-10") == ["2025-01-01", "2025-01-20", "2025-02-10"]
+
+
+def test_calendar_partial_chunk_persisted_and_resumed(tmp_path):
+    """第一段成功、第二段限频失败：已抓段立即落库，重跑只补剩余窗口。"""
+    db, config, repo, whitelist, fetcher = build(tmp_path)
+    db.execute("DELETE FROM trade_calendar WHERE market=?", (MARKET,))
+
+    class DenseChunkedSource(FakeSource):
+        """dense 形态：返回窗口内全部自然日，模拟 tushare trade_cal。"""
+        calendar_dense = True
+        calendar_chunk_years = 10
+
+        def __init__(self):
+            self.calls: list[tuple[str, str]] = []
+            self.fail_second = True
+
+        def get_calendar(self, market: str, start: str, end: str) -> pd.DataFrame:
+            self.calls.append((start, end))
+            if self.fail_second and start >= "2020-01-01":
+                raise DataSourceError("trade_cal 频率超限（1 次/3600 秒）")
+            from datetime import date as _date, timedelta as _td
+            cursor, last = _date.fromisoformat(start), _date.fromisoformat(end)
+            days = []
+            while cursor <= last:
+                days.append(cursor.isoformat())
+                cursor += _td(days=1)
+            return pd.DataFrame(
+                [{"exchange": "SSE", "cal_date": d, "is_open": 1, "pretrade_date": None} for d in days],
+                columns=CALENDAR_COLUMNS,
+            )
+
+    source = DenseChunkedSource()
+    fetcher.source = source
+    with pytest.raises(DataSourceError):
+        fetcher._ensure_calendar(FakeContext("cal-partial"), MARKET, "2010-01-01", "2026-11-22")
+
+    assert source.calls == [("2010-01-01", "2019-12-31"), ("2020-01-01", "2026-11-22")]
+    assert repo.calendar_count(MARKET) == 3652  # 第一段已落库（2010-01-01 ~ 2019-12-31 全部自然日）
+
+    source.fail_second = False
+    source.calls.clear()
+    fetcher._ensure_calendar(FakeContext("cal-resume"), MARKET, "2010-01-01", "2026-11-22")
+    assert source.calls == [("2020-01-01", "2026-11-22")]
+    assert repo.calendar_count(MARKET) > 3652
+
+
+# ===========================================================================
+# 日历缺失区间补拉（P0-3 回归：首尾齐全 + 中间洞不得绕过检测）
+# ===========================================================================
+def _all_natural_days(start: str, end: str) -> list[str]:
+    from datetime import date as _date, timedelta as _td
+    cursor, last = _date.fromisoformat(start), _date.fromisoformat(end)
+    days: list[str] = []
+    while cursor <= last:
+        days.append(cursor.isoformat())
+        cursor += _td(days=1)
+    return days
+
+
+class DenseCalendarSource(FakeSource):
+    """dense 形态：返回窗口内全部自然日（含休市日 is_open=0）。"""
+    calendar_dense = True
+
+    def __init__(self, days: list[str]):
+        self.calendar_dates = days
+        self.calendar_calls: list[tuple[str, str, str]] = []
+
+    def get_calendar(self, market: str, start: str, end: str) -> pd.DataFrame:
+        self.calendar_calls.append((market, start, end))
+        return pd.DataFrame(
+            [
+                {"exchange": "SSE", "cal_date": d, "is_open": 0, "pretrade_date": None}
+                for d in self.calendar_dates if start <= d <= end
+            ],
+            columns=CALENDAR_COLUMNS,
+        )
+
+
+def _seed_full_natural_days(db, market, days):
+    db.execute("DELETE FROM trade_calendar WHERE market=?", (market,))
+    db.executemany(
+        "INSERT INTO trade_calendar(market, cal_date, is_open, pretrade_date) VALUES(?, ?, 0, NULL)",
+        [(market, d) for d in days],
+    )
+
+
+
+def test_dense_calendar_middle_hole_only_fetches_hole(tmp_path):
+    """事故复现：首尾覆盖 + 中间 6.7 年洞 → 只补洞段，不重抓已覆盖段。"""
+    db, config, repo, whitelist, fetcher = build(tmp_path)
+    all_days = _all_natural_days("2010-01-01", "2026-12-06")
+    head = [d for d in all_days if d <= "2019-12-31"]
+    tail = [d for d in all_days if d >= "2026-09-23"]
+    _seed_full_natural_days(db, MARKET, head + tail)
+
+    source = DenseCalendarSource(all_days)
+    fetcher.source = source
+    ctx = FakeContext("cal-middle-hole")
+    fetcher._ensure_calendar(ctx, MARKET, "2010-01-01", "2026-12-06")
+
+    assert source.calendar_calls == [(MARKET, "2020-01-01", "2026-09-22")]
+    assert repo.calendar_count(MARKET) == len(all_days)
+    assert any("补齐交易日历" in message for _level, message in ctx.logs)
+
+
+def test_dense_calendar_only_tail_missing(tmp_path):
+    """仅缺尾部：已覆盖至 11-22，end=12-06 → 只补 11-23 ~ 12-06。"""
+    db, config, repo, whitelist, fetcher = build(tmp_path)
+    all_days = _all_natural_days("2010-01-01", "2026-11-22")
+    _seed_full_natural_days(db, MARKET, all_days)
+
+    source = DenseCalendarSource(_all_natural_days("2010-01-01", "2026-12-06"))
+    fetcher.source = source
+    fetcher._ensure_calendar(FakeContext("cal-tail"), MARKET, "2010-01-01", "2026-12-06")
+
+    assert source.calendar_calls == [(MARKET, "2026-11-23", "2026-12-06")]
+
+
+def test_dense_calendar_empty_fetches_whole_window(tmp_path):
+    """全空日历：整窗缺失，按 10 年分段抓取。"""
+    db, config, repo, whitelist, fetcher = build(tmp_path)
+    _seed_full_natural_days(db, MARKET, [])
+
+    class ChunkedDenseSource(DenseCalendarSource):
+        calendar_chunk_years = 10
+
+    source = ChunkedDenseSource(_all_natural_days("2010-01-01", "2026-11-22"))
+    fetcher.source = source
+    fetcher._ensure_calendar(FakeContext("cal-empty"), MARKET, "2010-01-01", "2026-11-22")
+
+    assert source.calendar_calls == [
+        (MARKET, "2010-01-01", "2019-12-31"),
+        (MARKET, "2020-01-01", "2026-11-22"),
+    ]
+
+
+def test_sparse_calendar_ignores_weekends_and_holidays(tmp_path):
+    """sparse 源：正常周末/长假间隔不误报，人为大洞只补洞段。"""
+    db, config, repo, whitelist, fetcher = build(tmp_path)
+    db.execute("DELETE FROM trade_calendar WHERE market=?", (MARKET,))
+    # 正常形态：仅开市日，含 2025-01-31 ~ 2025-02-07 的春节长假
+    normal = ["2025-01-02", "2025-01-03", "2025-01-06", "2025-01-30", "2025-02-10"]
+    seed_calendar(db, MARKET, normal)
+    source = CountingCalendarSource(normal + ["2025-03-01"])
+    fetcher.source = source
+    fetcher._ensure_calendar(FakeContext("cal-normal"), MARKET, "2025-01-02", "2025-02-10")
+    assert source.calendar_calls == []  # 最大间隔 11 天 < 31
+
+    # 人为删出 > 31 天洞（01-06 → 03-01，54 天）：种入 03-01 并清掉中间日期
+    db.execute("DELETE FROM trade_calendar WHERE market=? AND cal_date>'2025-01-06'", (MARKET,))
+    seed_calendar(db, MARKET, ["2025-03-01"])
+    source.calendar_calls.clear()
+    fetcher._ensure_calendar(FakeContext("cal-sparse-hole"), MARKET, "2025-01-02", "2025-03-01")
+    assert source.calendar_calls == [(MARKET, "2025-01-07", "2025-02-28")]
+
+
+def test_calendar_outside_window_does_not_affect_detection(tmp_path):
+    """窗口外的已有日历不参与缺失判定。"""
+    db, config, repo, whitelist, fetcher = build(tmp_path)
+    all_days = _all_natural_days("2000-01-01", "2026-12-06")
+    # 只覆盖窗口外（2000-2009）+ 窗口内第一天
+    seed_days = [d for d in all_days if d < "2010-01-01"]
+    _seed_full_natural_days(db, MARKET, seed_days)
+
+    source = DenseCalendarSource(all_days)
+    fetcher.source = source
+    fetcher._ensure_calendar(FakeContext("cal-outside"), MARKET, "2010-01-01", "2026-12-06")
+
+    assert source.calendar_calls == [(MARKET, "2010-01-01", "2026-12-06")]
+
+
+# ===========================================================================
+# 水位推进前密度守卫（P0-3 双保险）
+# ===========================================================================
+def test_watermark_density_guard_rejects_holey_plan(tmp_path, monkeypatch):
+    """洞密度清单：数据照常提交，但水位不推进、ERROR 日志 + result.message 提示。"""
+    db, config, repo, whitelist, fetcher = build(tmp_path)
+    # 5 年仅 500 个交易日（100/年）→ 命中下限；间隔约 3.6 天 < 31 不触发日历补拉
+    _span = _all_natural_days("2020-01-01", "2025-01-01")
+    dates = [_span[round(i * (len(_span) - 1) / 499)] for i in range(500)]
+    db.execute("DELETE FROM trade_calendar WHERE market=?", (MARKET,))
+    seed_calendar(db, MARKET, dates)
+    assert len(dates) == 500
+
+    # 让每一天都“抓取成功”（不做真实 staging 写入），把测试焦点放在水位守卫上
+    monkeypatch.setattr(
+        fetcher, "_process_unit",
+        lambda ctx, market, trade_date, codes, batch_id, task_type, executor_name:
+        ("done", [], 0, 0, 0, None, []),
+    )
+
+    ctx = FakeContext("wm-hole")
+    set_calls = []
+    real_set = repo.set_sync_state
+    monkeypatch.setattr(repo, "set_sync_state", lambda *a, **kw: set_calls.append((a, kw)) or real_set(*a, **kw))
+
+    result = fetcher.run(ctx, {"market": MARKET, "mode": "incremental", "end": "2026-12-04"})
+    # 500 个日期全部抓取成功 → 数据照常提交，但密度守卫拒绝推进水位
+    assert result["dates_failed"] == 0
+    assert result["dates_done"] == 500
+    assert set_calls == []
+    assert result["watermark_advanced"] is False
+    assert repo.sync_state_watermark(MARKET) is None
+    assert "日历疑似空洞" in result["message"]
+    assert any(level == "ERROR" and "日历疑似空洞" in message for level, message in ctx.logs)
+
+
+def test_watermark_density_guard_allows_normal_and_short(tmp_path):
+    """正常密度（>150/年）与短窗口（<1 年）放行。"""
+    db, config, repo, whitelist, fetcher = build(tmp_path)
+    ctx = FakeContext("wm-density")
+    normal = _all_natural_days("2010-01-01", "2026-12-04")
+    assert fetcher._watermark_density_ok(ctx, MARKET, "2010-01-01", "2026-12-04", normal) is True
+    assert fetcher._watermark_density_ok(ctx, MARKET, "2025-01-01", "2025-01-06", normal[:3]) is True
+    assert not any("日历疑似空洞" in message for _level, message in ctx.logs)
+
+
+def test_watermark_density_guard_all_reuse_branch(tmp_path, monkeypatch):
+    """全复用早退分支同样受密度守卫。"""
+    db, config, repo, whitelist, fetcher = build(tmp_path)
+    _span = _all_natural_days("2010-01-01", "2026-12-04")
+    # 2478 个交易日 / 16.9 年 ≈ 146/年，低于 150 下限；间隔约 2.5 天 < 31 不触发日历补拉
+    dates = [_span[round(i * (len(_span) - 1) / 2477)] for i in range(2478)]  # 全跨度均分 2478 点
+    db.execute("DELETE FROM trade_calendar WHERE market=?", (MARKET,))
+    seed_calendar(db, MARKET, dates)
+
+    # 让所有日期的 bars+adj 单元都被判为 applied → 走全复用早退
+    units = []
+    for d in dates:
+        for kind in ("bars", "adj"):
+            units.append({"unit_key": d, "kind": kind, "status": "applied", "path": "nonexistent"})
+    monkeypatch.setattr(fetcher.staging, "reusable_units", lambda *a, **kw: units)
+
+    ctx = FakeContext("wm-reuse")
+    set_calls = []
+    monkeypatch.setattr(repo, "set_sync_state", lambda *a, **kw: set_calls.append((a, kw)))
+
+    result = fetcher.run(ctx, {"market": MARKET, "mode": "incremental", "end": "2026-12-04"})
+
+    assert set_calls == []
+    assert result["watermark_advanced"] is False
+    assert "日历疑似空洞" in result["message"]
