@@ -83,7 +83,7 @@ data/                  # 运行时 DB/日志/staging（gitignore 根级锚定 /d
 - 中文沟通；结论先行（完成情况 / 剩余问题 / 下一步）。
 - **技术问题直接修**（含文档矛盾）；仅个人偏好/口味类选择先向用户确认。
 - 大块交付后用户可能「自己先看看」——此时停止推进，简短收尾。
-- 功能开发必须走 SDD：`.comate/specs/{name}/doc.md → tasks.md → 逐任务执行 → summary.md`；每任务后跑 pytest，不许堆积未验证改动。该规则保留为后续开发的协作约定，不追溯补历史产物；当前 `.comate/specs/` 为空属预期状态。
+- 功能开发必须走 SDD：`.comate/specs/{name}/doc.md → tasks.md → 逐任务执行 → summary.md`；每任务后跑 pytest，不许堆积未验证改动。该规则为开发协作约定，`.comate/specs/` 目前不纳入 git 版本管理。
 - 交付前自查：pytest 全绿 + frontend_smoke 通过；**本仓不引入 git**（版本管理由用户另行维护，勿初始化/操作版本控制）。该条保留为协作约定：仓库中已有的 `.git/` 与 `.github/workflows/` 视为外部既有设施，不代表本流程可主动操作版本控制。
 
 ## 7. 文档索引
