@@ -69,6 +69,7 @@ POST /api/tasks {task_type, executor, market, params}
 - **带 symbols 不推水位**：增量带显式 symbols 是部分抓取，不推进整市场 WHITELIST 水位（其余白名单成员该段历史仍需覆盖）；
 - **0 命中判失败**：源有数据但 0 命中目标集合 → 当日失败、不推水位（白名单含源不覆盖标的时持续失败直到移除，可见可处置，不再静默永久跳过）；
 - **akshare 单标的失败写任务结果**：单标的接口失败只跳过该标的（不阻断整日），失败清单经 `df.attrs["failed_symbols"]` 传出并汇总进任务结果 `result["failed_symbols"]`（任务详情可见、可查），水位仍推进（避免退市标卡死整市场）；缺失数据需用日K区间/修复或质量页一键补缺。
+- **交易日历缺窗补拉与水位密度守卫（I-22）**：`_plan` 先检测请求窗口内的日历空洞——dense 源（tushare `trade_cal` 返回全自然日）按“自然日无行”判缺，sparse 源（akshare 指数日K只返回开市日）按相邻开市日间隔 >31 自然日判洞；窗口外的日历不参与判定。`_ensure_calendar` 只补缺失窗口，tushare 按 `calendar_chunk_years=10` 分段、每段成功后立即落库，重跑只拉剩余段。增量推进水位前 `_watermark_density_ok` 做密度 sanity：实际清单跨度超过 1 年且交易日数 <150/年时不推进水位，并在 `result.message` 与任务日志记录“日历疑似空洞”；数据照常入库，检查/补齐日历后重跑即可。
 
 ## 4. 执行器注册表扩展点（data/executors.py）
 
@@ -89,10 +90,12 @@ ExecutorSpec(name, task_type, source, markets, handler, params_schema, implement
 
 限频：`fetch.rpm / meta_rpm` 令牌桶 + 服务端限频协商（协商值不被配置覆盖）；实测东财(EM)接口会触发 IP 限流 → 港美股走 Sina。详见 `DATA_SOURCES.md`。
 
+日历补齐：tushare `trade_cal` 返回全自然日（dense，10 年分段、逐段落库）；akshare 指数日K只返回开市日（sparse，>31 自然日间隔判洞）。补齐与水位密度守卫见 §3 与 `INVARIANTS.md` I-22。
+
 ## 6. CPU/并发限流（task_center.py）
 
 - 并发上限 `task.max_concurrency=10`（Semaphore；超限 PENDING 排队，不占工作线程）。
-- 单任务占空比节流：`ctx.checkpoint()` 内 `sleep = cpu × (1/budget − 1)`（`time.process_time()` 计量，IO 不计入）。
+- 单任务占空比节流：`ctx.checkpoint()` 内 `sleep = min(cpu × (1/budget − 1), 10s)`（`time.thread_time()` 计量本线程 CPU 时间，IO 不计入；10 秒为防假死上限）。
 - 全局预算分摊：`budget = min(cpu_ratio, cpu_budget_ratio / active)`。
 - DB 提交单写队列：`staging._COMMIT_LOCK`。
 - 配置：`task.max_concurrency / cpu_ratio=0.10 / cpu_budget_ratio=0.50`。
@@ -106,8 +109,8 @@ ExecutorSpec(name, task_type, source, markets, handler, params_schema, implement
 
 ## 8. 错误码（api/responses.py）
 
-`1001 config · 1002 datasource · 1003 token · 2001~2004 task · 3001 executor · 4001 参数/查询 · 5001 whitelist · 5002 mv_unit · 6001 market · 7001 staging · 9999 兜底`
+`1001 config · 1002 datasource · 1003 token · 2000 task 基类 · 2001~2004 任务错误 · 3001 executor · 4001 参数/查询 · 5001 whitelist · 5002 mv_unit（历史映射码，当前无抛出，保留兼容） · 6001 market · 7001 staging · 9999 兜底`
 
 ## 9. 配置键（config.py DEFAULTS）
 
-`server.port=8203 · server.stop_wait_sec=0 · task.max_concurrency=10 · task.cpu_ratio=0.10 · task.cpu_budget_ratio=0.50 · fetch.rpm=120 · fetch.meta_rpm=1 · fetch.timeout_sec=15 · fetch.retry_max=3 · data.start_date=2010-01-01 · whitelist.metric=total_mv · whitelist.threshold_wan=500000.0 · staging.retention_days=30 · task.retention_days=90 · sse.heartbeat_sec=15`；`datasource.*` 仅「数据源配置」页读写。A 股元数据只收录当前上市（L）股票（单次 `stock_basic` 调用），见 `data/tushare_source.py`。
+`server.port=8203 · server.stop_wait_sec=0 · task.max_concurrency=10 · task.cpu_ratio=0.10 · task.cpu_budget_ratio=0.50 · fetch.rpm=120 · fetch.meta_rpm=1 · fetch.timeout_sec=15 · fetch.retry_max=3 · data.start_date=2010-01-01 · whitelist.metric=total_mv · whitelist.threshold_wan=500000.0 · staging.retention_days=30 · task.retention_days=90 · sse.heartbeat_sec=15`；`server.stop_wait_sec=0` 时 `/api/system/stop` 不设等待上限，关闭阶段 `server.py` 用 `or 5.0` 兜底等待 5 秒；非零值按配置秒数作为普通停止的等待上限（超时强制退出）；`datasource.*` 仅「数据源配置」页读写。A 股元数据只收录当前上市（L）股票（单次 `stock_basic` 调用），见 `data/tushare_source.py`。

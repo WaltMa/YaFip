@@ -1,6 +1,6 @@
 # 数据源接口摸底与扩展指南
 
-> 实测结论（akshare 1.20.64）。新增/替换数据源执行器前先读本文。
+> 实测结论（akshare 1.20.x；当前环境 1.20.65，早期记录为 1.20.64）。新增/替换数据源执行器前先读本文。
 
 ## 1. 现有数据源
 
@@ -8,6 +8,8 @@
 |---|---|---|---|---|---|---|---|
 | tushare | CN_A | 需要 | `daily` | `stock_basic`（仅股票） | `trade_cal(SSE)` | `adj_factor` → FACTOR | `daily_basic` → instrument_metric |
 | akshare | HK/US | 无需 | Sina 系列 | `stock_hk_spot_sina` / `stock_us_name_sina` | 由指数日K推导 | 无 → NONE/1.0 | 无（白名单手工） |
+
+日历口径：tushare `trade_cal` 返回全自然日（dense），单次最多约 6000 行 → 按 10 年分段、每段成功后立即落库；akshare 指数日K只返回开市日（sparse），相邻开市日间隔 >31 自然日视为空洞。缺窗补齐与水位密度守卫见 `INVARIANTS.md` I-22。
 
 ## 2. akshare 接口实测（列名与单位）
 
@@ -17,7 +19,7 @@
   `date/open/high/low/close/volume`（**无 amount**；含非交易日 NaN 占位行，适配器按 close 过滤）
 - 指数日K：HK `index_hk_daily_sina(symbol='CES100')`；US `index_us_daily_sina(symbol='.INX')`（**仅 .IXIC/.DJI/.INX/.NDX，无 VIX**）
 - 元数据：HK `stock_hk_spot_sina()` → `代码/中文名称/英文名称`（分页慢）；US `stock_us_name_sina()` → `name/cname/symbol`（轻量；US 全量同步仍分钟级）
-- A股日历：`calendar_trade_date_hist_sina()`
+- A股日历：`calendar_trade_date_hist_sina()`（akshare 侧可用；本项目 A 股实际走 tushare `trade_cal`，见 §1 日历口径）
 
 ## 3. 实测风险
 

@@ -25,4 +25,5 @@
 | I-19 | 配置/白名单门槛拒绝 nan/inf 毒值（否则持久化后 JSON 序列化 500） | config._require_int/_require_float 的 isfinite 检查；whitelist.update_config |
 | I-20 | 服务仅接受本机回环 Host（127.0.0.1/localhost/::1），防 DNS rebinding；api_url 仅 https 或本机 http（防 token 明文外发） | server._hostname_allowed；routes_datasource._validate_api_url；test_origin_guard |
 | I-21 | 增量 0 命中判失败（不推水位）；增量带显式 symbols 不推进整市场水位；未收盘不纳入“市场本地今天”（按市场本地日期+时间判定，US 不依赖服务器日期） | fetcher._process_unit / run / _plan；test_bugfix_regression |
+| I-22 | 交易日历只按缺失窗口补拉；tushare 10 年分段且每段成功后立即落库；水位推进前做密度 sanity——跨年清单交易日 <150/年时不推进水位，并在任务结果 message / 任务日志记录“日历疑似空洞” | fetcher._calendar_missing_windows / _ensure_calendar / _fetch_calendar / _watermark_density_ok；tushare_source.calendar_chunk_years=10 与 calendar_dense=True；test_fetcher 的日历补缺、分段续传、密度守卫用例 |
 

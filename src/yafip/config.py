@@ -27,8 +27,9 @@ DEFAULTS: dict[str, str] = {
     "sse.heartbeat_sec": "15",
 }
 
-# CPU 并发限流键已落地（DEFAULTS + VALIDATORS），
-# 界面「系统设置」可见可配；优先级「真实环境变量 > .env > 界面配置」。
+# CPU 并发限流键已落地（DEFAULTS + VALIDATORS），界面「系统设置」可见可配。
+# 注意：这些业务配置只从 app_config 读取，没有环境变量覆盖；
+# 仅端口/根目录/env 文件路径支持 YAFIP_PORT、YAFIP_HOME、YAFIP_ENV_FILE（见 runtime.py）。
 
 # 2026-11 起默认端口由 8765 调整为 8203，启动时自动迁移旧默认值（一次性）
 LEGACY_SERVER_PORT = "8765"

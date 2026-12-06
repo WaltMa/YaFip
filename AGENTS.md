@@ -35,8 +35,11 @@ src/yafip/
     repository.py      # 读写（含查询时复权 CTE）；行情写只经 staging
     staging.py         # created→validated→applied 状态机 + 校验器 + 单事务提交 + 复用/保留
     executors.py       # ExecutorSpec/Registry（扩展点）+ build_default_registry
+    registry.py        # 数据源元数据注册表（数据源配置页与 API 校验的唯一来源）
     service.py         # DataService.submit（注册中心校验；注入 market/executor 到 params）
     tasks/             # handler：meta_sync_all/symbols、whitelist_update、bars_incremental/range（handlers.py 装配，按 source 绑定 Fetcher）
+      policy.py        # 复权策略、市场单位、市场本地收盘判定
+      meta.py          # 元数据同步 handler（validated 单元复用）
     fetcher.py         # 水位增量/区间抓取编排（复用三分支）
     whitelist.py       # 只进不出 + 读表规则
     quality.py         # 质量扫描（market 维度）
@@ -57,6 +60,7 @@ data/                  # 运行时 DB/日志/staging（gitignore 根级锚定 /d
 - 任务模型：`task_type × executor`；executor 在 `data/executors.py` 注册（**一个 executor 只绑 1 个 task_type**）；handler 名 = `tasks.*`（tushare）/ `tasks_ak.*`（akshare），在 `data/tasks/handlers.py` 装配；提交经 `DataService.submit`（校验不符 400，不进队列）。
 - 增量水位 `sync_state(market, dataset, scope='WHITELIST')`：整次成功才推进；`bars.range/full/repair` 永不推进；水位与白名单内容解耦。
 - 复用/保留语义见 `docs/INVARIANTS.md` I-01~I-04（VALIDATED 状态必须被使用、复用按 task_type/executor/symbols 隔离、incremental 保留到水位覆盖）。
+- 交易日历按缺失窗口补齐、水位推进前做密度守卫，见 I-22：`tushare` 10 年分段逐段落库，`fetcher._ensure_calendar` 只拉空洞；跨年清单密度 <150 交易日/年时不推进水位并写任务 message。
 - 错误：业务异常带 `code` + `http_status`，挂到 `api/responses.install_error_handlers`（错误码见 ARCHITECTURE §错误码）。
 - 配置：新键进 `config.DEFAULTS` + `VALIDATORS`；`datasource.*` 只经「数据源配置」页读写（/api/config 过滤、拒绝 set_many）。
 - 迁移：`migrations.py` 最小脚手架（按 user_version 推进）；schema 变更=新迁移；旧库（`user_version < 10`）由 `init_schema` 版本守卫**直接报错并提示归档**，不迁移。
@@ -79,8 +83,8 @@ data/                  # 运行时 DB/日志/staging（gitignore 根级锚定 /d
 - 中文沟通；结论先行（完成情况 / 剩余问题 / 下一步）。
 - **技术问题直接修**（含文档矛盾）；仅个人偏好/口味类选择先向用户确认。
 - 大块交付后用户可能「自己先看看」——此时停止推进，简短收尾。
-- 功能开发必须走 SDD：`.comate/specs/{name}/doc.md → tasks.md → 逐任务执行 → summary.md`；每任务后跑 pytest，不许堆积未验证改动。
-- 交付前自查：pytest 全绿 + frontend_smoke 通过；**本仓不引入 git**（版本管理由用户另行维护，勿初始化/操作版本控制）。
+- 功能开发必须走 SDD：`.comate/specs/{name}/doc.md → tasks.md → 逐任务执行 → summary.md`；每任务后跑 pytest，不许堆积未验证改动。该规则保留为后续开发的协作约定，不追溯补历史产物；当前 `.comate/specs/` 为空属预期状态。
+- 交付前自查：pytest 全绿 + frontend_smoke 通过；**本仓不引入 git**（版本管理由用户另行维护，勿初始化/操作版本控制）。该条保留为协作约定：仓库中已有的 `.git/` 与 `.github/workflows/` 视为外部既有设施，不代表本流程可主动操作版本控制。
 
 ## 7. 文档索引
 
