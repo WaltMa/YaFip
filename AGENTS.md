@@ -93,3 +93,4 @@ data/                  # 运行时 DB/日志/staging（gitignore 根级锚定 /d
 - `docs/ARCHITECTURE.md` — 当前代码架构（分层/表/任务生命周期/扩展点）
 - `docs/INVARIANTS.md` — 红线清单（验收对照）
 - `docs/DATA_SOURCES.md` — 数据源接口摸底与扩展指南（新增数据源先读它）
+- `docs/RUNBOOK.md` — 排障手册（症状→诊断→处置；备份/恢复、限频惩罚、staging 异常）
