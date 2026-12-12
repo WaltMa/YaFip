@@ -1,6 +1,6 @@
-# YaFip 数据字典（当前库 user_version=10）
+# YaFip 数据字典（当前库 user_version=11）
 
-> 权威 DDL 见 `src/yafip/core/schema.sql`（13 张表）；本文解释**字段口径与枚举来源**，不复制 DDL。
+> 权威 DDL 见 `src/yafip/core/schema.sql`（19 张表）；本文解释**字段口径与枚举来源**，不复制 DDL。
 > 架构见 `ARCHITECTURE.md`；红线见 `INVARIANTS.md`；排障见 `RUNBOOK.md`。
 > 通用约定：日期 `YYYY-MM-DD`，时间戳 `YYYY-MM-DDTHH:MM:SS`；`market ∈ {CN_A, HK, US}`；`symbol` 是内部规范化符号（executor 边界生成），`ts_code` 只是源侧字段。
 
@@ -133,8 +133,8 @@ CN_A 手工新增按 tushare `daily` 实际覆盖正向放行（沪 `6` / 深 `0
 | 字段 | 口径 |
 |---|---|
 | `task.id` | 主键（文本 ID） |
-| `task.task_type` | `meta.sync_all` / `meta.sync_symbols` / `whitelist.update` / `bars.incremental` / `bars.range`（+ `quality.scan`） |
-| `task.executor` | 注册名，如 `tushare.bars.incremental`；1 executor 只绑 1 task_type（I-05） |
+| `task.task_type` | `meta.sync_all` / `meta.sync_symbols` / `whitelist.update` / `bars.incremental` / `bars.range`（+ 辅助任务 `quality.scan` / `derived.rebuild`） |
+| `task.executor` | 注册名，如 `tushare.bars.incremental`；1 executor 只绑 1 task_type（I-05）。辅助任务不经注册表，用 `local.quality.scan` / `local.derived.rebuild` |
 | `task.market` | `CN_A` / `HK` / `US` / NULL（跨市场） |
 | `task.source` | `manual` / `system`；无例行调度，一律人工触发（I-09） |
 | `task.lock_key` | `(task_type, market)` 派生，同键互斥 |
@@ -158,6 +158,57 @@ CN_A 手工新增按 tushare `daily` 实际覆盖正向放行（沪 `6` / 深 `0
 
 **质量扫描的盲区**：`missing_days` 从 `instrument` 表出发取白名单标的；不在 `instrument` 的标的（如未接入的 ETF）不会被扫描——这正是 I-23 入口门禁要防的静默缺口。
 
-## 3. 已废弃表（不要再引用）
+## 3. 派生层表（schema v11 新增，仅由 `derived.rebuild` 任务写入）
+
+### `derived_bar` — 多周期派生行情
+
+| 字段 | 口径 |
+|---|---|
+| `market`, `symbol`, `period`, `bar_date` | 复合主键（WITHOUT ROWID）；`period ∈ {D,W,M,Q,Y}`；`bar_date` 对 D 为交易日，其余为**周期最后一个交易日** |
+| `first_date` / `last_date` | 周期内首个 / 最后一个交易日（D 时同 `bar_date`） |
+| `is_partial` | 0/1；首尾不完整周期（数据起点落在周期中段、上市日落在周期中段的首周期、当前未结束周期）；D 恒为 0。头部按 `trade_calendar.cal_date`（CN_A），HK/US 无日历时降级按周期自然边界判断 |
+| `open_raw` / `high_raw` / `low_raw` / `close_raw` / `pre_close_raw` | 原始价；聚合周期取首日开盘、周期极值、末日收盘 |
+| `open_qfq` / `high_qfq` / `low_qfq` / `close_qfq` / `pre_close_qfq` | 前复权价 = 原始价 × 当日因子 ÷ `anchor_factor`；**hfq 不落列**，读时 `qfq × anchor_factor`（全周期通用） |
+| `change_qfq` / `pct_chg` | `close_qfq − pre_close_qfq`；涨跌幅为百分数（1.5 表示 1.5%），前收为 0/NULL 时为 NULL |
+| `vol` / `amount` | 原始成交量额，**不随复权调整**；聚合周期为周期内求和 |
+| `currency` / `vol_unit` / `amount_unit` | 单位三元组，与 `bar_daily` 一致（见 §1 市场与单位） |
+| `adj_factor` | `bar_date` 对应因子（缺失按「≤ 当日最近一个有效因子」前向填充，必须 > 0）；港美股恒 1.0 |
+| `anchor_factor` | 该 `(market,symbol)` 全历史最新有效因子，不受查询区间影响；港美股恒 1.0 |
+| `data_version` / `built_at` | 数据版本与构建时间，同一 `(market,symbol,period)` 内为常量 |
+
+索引：主键覆盖单标的 + 单周期 + 日期区间；`idx_derived_market_period_date(market, period, bar_date)` 服务跨标的按日期取截面。
+
+### `derived_state` — 构建状态与指纹
+
+| 字段 | 口径 |
+|---|---|
+| `market`, `symbol`, `period` | 复合主键（WITHOUT ROWID） |
+| `built_through` | 一期等于 `last_date`；预留给未来增量模式 |
+| `raw_fingerprint` | 原始层指纹：`bars 行数 : 最大 bar 日期 : open/high/low/close/vol/amount 六列整数化求和 : 因子行数 : 最大因子日期 : 因子整数化求和`。六列都要纳入，才能识别等行数的覆盖修正；整数化 `CAST(x*100 AS INTEGER)` 后用 Python 大整数求和，重建与过期检测复用同一函数 |
+| `anchor_factor` / `config_version` / `data_version` | 锚点、内置公式版本、`hash(raw_fingerprint + anchor_factor + config_version)` |
+| `row_count` / `status` / `last_built_at` / `error` | 行数、状态（一期成功写 `success`）、构建时间、错误；`building`/`failed` 为增量模式预留 |
+
+**过期（stale）**：当前原始层指纹 ≠ `derived_state.raw_fingerprint` 即派生数据落后于原始层；`/api/derived/state` 与 `/api/derived/kline` 返回该标记，一期不自动重建。
+
+### `indicator_def` / `chart_profile` — 指标定义与看盘模板
+
+| 字段 | 口径 |
+|---|---|
+| `indicator_def.id` / `name` / `kind` | 内置指标**不落库**（代码常量为唯一来源，id 前缀 `builtin.`）；库内只存 `kind=CUSTOM` 的自定义定义 |
+| `indicator_def.expr` | 受限 DSL 表达式；白名单函数 `REF/MA/EMA/SMA/STD/HHV/LLV/CROSS/ABS/MAX/MIN` + 四则运算，字段 `CLOSE/OPEN/HIGH/LOW/VOL/AMOUNT/DI`；禁止 `eval` |
+| `indicator_def.panel` | `main` / `sub` |
+| `indicator_def.param_schema_json` / `default_params_json` | 参数约束与默认值 JSON；内置 MA/BOLL 的 N 限 5–250（写在代码常量里） |
+| `indicator_def.builtin` | 恒 0 的预留字段（内置与否看 `kind` 与 id 前缀） |
+| `indicator_def.enabled` / `version` / `created_at` / `updated_at` | 启用状态（删除为软删除 `enabled=0`）、版本与时间戳 |
+| `chart_profile.period` / `adj_mode` | `D/W/M/Q/Y`；`raw/qfq/hfq`。一个模板绑定一个周期，指标参数按周期独立 |
+| `chart_profile.main_json` / `sub_json` | 指标实例数组（id / kind / params / color / visible；自定义实例带 `def_id`）；副图含成交量均线与当前副图指标实例及参数 |
+| `chart_profile.is_default` | 每个 `market + period` 至多一个默认模板 |
+
+### 预留表（一期建表不写入）
+
+- `derived_indicator_cache`：主键 `(market, symbol, period, indicator_id, params_hash, data_version)`，`series_json` 存指标结果；实时计算成为瓶颈时启用，不改其他表。
+- `dataset_def`：训练数据配方（`symbols_json` / `period` / `adj_mode` / `indicators_json` / `label_spec_json` / `data_version` / `output_path` 等）与版本；保证实验可复现。导出的 CSV 文件本身是最终产物，不依赖 DB 回滚。
+
+## 4. 已废弃表（不要再引用）
 
 `stock_basic` / `stock_daily` / `stock_adj_factor` / `fetch_progress` / `datasource_config` / `schedule` —— 均不再建表；覆盖事实以 `bar_daily` + staging + `sync_state` 为准（I-06/DO NOT 清单）。

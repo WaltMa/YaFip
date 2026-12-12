@@ -33,7 +33,7 @@ def initialize(root: Path) -> InitResult:
             return InitResult(
                 "created",
                 0,
-                "首次创建数据库：全新 schema（user_version=10），白名单为空",
+                "首次创建数据库：全新 schema（user_version=11），白名单为空",
             )
         count = repo.member_count()
         if count > 0:

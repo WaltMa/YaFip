@@ -1,4 +1,4 @@
--- yafip 权威 DDL（/ user_version 10）
+-- yafip 权威 DDL（/ user_version 11）
 -- 多市场数据底座：统一 (market, symbol) 二元主键；日 K 仅白名单；元数据全量。
 -- 所有 CREATE 均带 IF NOT EXISTS，服务启动可重复执行（幂等）。
 -- 日期统一 ISO：YYYY-MM-DD；时间戳统一 YYYY-MM-DDTHH:MM:SS。
@@ -207,11 +207,131 @@ CREATE TABLE IF NOT EXISTS data_quality_issue (
 CREATE INDEX IF NOT EXISTS idx_quality_unresolved ON data_quality_issue(resolved, detected_at DESC);
 
 -- ---------------------------------------------------------------------------
+-- 派生数据层（v11）：由 derived.rebuild 任务从原始层全量重建，可删除后重建。
+-- 这些表不是 I-01 约束的原始行情表；写入走 derived.rebuild 任务，
+-- 并复用 staging 的提交单写队列（I-14）。
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS derived_bar (
+    market        TEXT NOT NULL,              -- CN_A / HK / US
+    symbol        TEXT NOT NULL,
+    period        TEXT NOT NULL,              -- D / W / M / Q / Y
+    bar_date      TEXT NOT NULL,              -- D=交易日；其余=周期最后交易日
+    first_date    TEXT NOT NULL,              -- 周期首个交易日
+    last_date     TEXT NOT NULL,              -- 周期最后交易日（D 同 bar_date）
+    is_partial    INTEGER NOT NULL DEFAULT 0, -- 残周期标记
+    open_raw      REAL,
+    high_raw      REAL,
+    low_raw       REAL,
+    close_raw     REAL,
+    pre_close_raw REAL,
+    open_qfq      REAL,
+    high_qfq      REAL,
+    low_qfq       REAL,
+    close_qfq     REAL,
+    pre_close_qfq REAL,
+    change_qfq    REAL,                       -- close_qfq - pre_close_qfq
+    pct_chg       REAL,                       -- change_qfq / pre_close_qfq * 100
+    vol           REAL,                       -- 原始成交量，不随复权调整
+    amount        REAL,                       -- 原始成交额，不随复权调整
+    currency      TEXT,
+    vol_unit      TEXT,
+    amount_unit   TEXT,
+    adj_factor    REAL,                       -- bar_date 当日因子（缺失已前向填充）
+    anchor_factor REAL,                       -- 全历史最新有效因子
+    data_version  TEXT NOT NULL,
+    built_at      TEXT NOT NULL,
+    PRIMARY KEY (market, symbol, period, bar_date)
+) WITHOUT ROWID;
+-- 主键已覆盖「单标的 + 单周期 + 日期区间」查询（可反向扫描）；
+-- 本索引服务跨标的按日期取截面（全市场某日/某区间）。
+CREATE INDEX IF NOT EXISTS idx_derived_market_period_date
+    ON derived_bar(market, period, bar_date);
+
+CREATE TABLE IF NOT EXISTS derived_state (
+    market         TEXT NOT NULL,
+    symbol         TEXT NOT NULL,
+    period         TEXT NOT NULL,
+    built_through  TEXT,                      -- 预留：未来增量用；一期等于 last_date
+    raw_fingerprint TEXT,                     -- 原始层指纹
+    anchor_factor  REAL,
+    config_version TEXT,                      -- 内置公式/指标定义版本
+    data_version   TEXT,
+    row_count      INTEGER NOT NULL DEFAULT 0,
+    status         TEXT NOT NULL,             -- success；building / failed 为增量模式预留
+    last_built_at  TEXT,
+    error          TEXT,
+    PRIMARY KEY (market, symbol, period)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS indicator_def (
+    id                 TEXT PRIMARY KEY,
+    name               TEXT NOT NULL,
+    kind               TEXT NOT NULL,          -- CUSTOM（内置指标不落库）
+    expr               TEXT NOT NULL,          -- DSL 表达式
+    panel              TEXT NOT NULL,          -- main / sub
+    param_schema_json  TEXT NOT NULL,          -- 参数约束 JSON，如 {"N":{"min":5,"max":250,"default":20}}
+    default_params_json TEXT NOT NULL,         -- 默认参数 JSON，如 {"N":20}
+    builtin            INTEGER NOT NULL DEFAULT 0, -- 预留字段，恒为 0
+    enabled            INTEGER NOT NULL DEFAULT 1,
+    version            INTEGER NOT NULL DEFAULT 1,
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chart_profile (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    market      TEXT,
+    period      TEXT NOT NULL DEFAULT 'D',
+    adj_mode    TEXT NOT NULL DEFAULT 'qfq',  -- raw / qfq / hfq
+    main_json   TEXT NOT NULL,                -- 主图指标实例数组 JSON
+    sub_json    TEXT NOT NULL,                -- 副图指标实例数组 JSON
+    is_default  INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+-- ---------------------------------------------------------------------------
+-- 预留表（一期只建表不写入）
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS derived_indicator_cache (
+    market       TEXT NOT NULL,
+    symbol       TEXT NOT NULL,
+    period       TEXT NOT NULL,
+    indicator_id TEXT NOT NULL,
+    params_hash  TEXT NOT NULL,
+    data_version TEXT NOT NULL,
+    series_json  TEXT NOT NULL,
+    built_at     TEXT NOT NULL,
+    PRIMARY KEY (market, symbol, period, indicator_id, params_hash, data_version)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS dataset_def (
+    id              TEXT PRIMARY KEY,
+    name            TEXT NOT NULL,
+    symbols_json    TEXT NOT NULL,
+    market          TEXT,
+    period          TEXT NOT NULL,
+    adj_mode        TEXT NOT NULL,
+    indicators_json TEXT NOT NULL,
+    start_date      TEXT,
+    end_date        TEXT,
+    label_spec_json TEXT,
+    data_version    TEXT,
+    output_path     TEXT,
+    row_count       INTEGER NOT NULL DEFAULT 0,
+    version         INTEGER NOT NULL DEFAULT 1,
+    created_at      TEXT NOT NULL,
+    built_at        TEXT
+);
+
+-- ---------------------------------------------------------------------------
 -- 说明
 -- 旧表 stock_basic / stock_daily / stock_adj_factor / fetch_progress /
 -- datasource_config / schedule 不再建表；版本化迁移由最小迁移脚手架承载
--- （migrate_base_v10 占位，仅框架）。
--- 版本守卫：user_version < 10 的旧库在 init_schema() 中直接报错并提示归档。
+-- （migrate_base_v10 / migrate_derived_v11 均为占位，仅框架）。
+-- 版本守卫：user_version < 10 的旧库在 init_schema() 中直接报错并提示归档；
+-- v10 库启动时执行本文件即可原地升级到 v11（全部 DDL 均为 IF NOT EXISTS）。
 -- ---------------------------------------------------------------------------
 
-PRAGMA user_version = 10;
+PRAGMA user_version = 11;

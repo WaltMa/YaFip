@@ -184,16 +184,20 @@ class AkshareSource(DataSource):
 
     # -- 连接测试 -----------------------------------------------------------
     def test_connection(self) -> dict:
+        # 只做轻量连通性探针（秒级）；stock_us_name_sina 全量名单 900+ 页、分钟级，
+        # 属于 meta 同步任务的职责，不能放在同步测试接口里。
         ak = _import_ak()
+        probes = (
+            ("stock_hk_hist", lambda: ak.stock_hk_hist_sina(symbol="00700", period="daily", adjust=""), "港股日K（00700）"),
+            ("stock_us_hist", lambda: ak.stock_us_hist_sina(symbol="AAPL", period="daily", adjust=""), "美股日K（AAPL）"),
+            ("index_us_daily", lambda: ak.index_us_daily_sina(symbol=US_CAL_INDEX), f"{US_CAL_INDEX} 指数日K（日历推导）"),
+        )
         steps: list[dict] = []
-        try:
-            df = ak.stock_us_name_sina()
-            steps.append({"name": "stock_us_name", "ok": len(df) > 0, "message": f"美股标的 {len(df)} 条"})
-        except Exception as exc:  # noqa: BLE001
-            steps.append({"name": "stock_us_name", "ok": False, "message": str(exc)[:120]})
-        try:
-            df = ak.index_us_daily_sina(symbol=US_CAL_INDEX)
-            steps.append({"name": "index_us_daily", "ok": df is not None and not df.empty, "message": ".INX 日K可用"})
-        except Exception as exc:  # noqa: BLE001
-            steps.append({"name": "index_us_daily", "ok": False, "message": str(exc)[:120]})
+        for name, fn, label in probes:
+            try:
+                df = fn()
+                ok = df is not None and not df.empty
+                steps.append({"name": name, "ok": ok, "message": f"{label} {len(df)} 行" if ok else f"{label} 返回空"})
+            except Exception as exc:  # noqa: BLE001
+                steps.append({"name": name, "ok": False, "message": str(exc)[:120]})
         return {"ok": all(s["ok"] for s in steps), "steps": steps}

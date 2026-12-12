@@ -1,6 +1,6 @@
 # YaFip
 
-**Yet Another Financial Independence Platform** —— 本地运行的量化平台（系统）：多市场（A股/港股/美股）日 K + 复权因子 + 白名单 + 人工触发的任务系统。面向优质标的的日 K 波段决策，**不做实盘、不做日内高频**；策略训练与简单回测为后续规划（未实现）。
+**Yet Another Financial Independence Platform** —— 本地运行的量化平台（系统）：多市场（A股/港股/美股）日 K + 复权因子 + 派生数据层（多周期前复权行情与实时指标）+ 白名单 + 人工触发的任务系统 + K 线分析页。面向优质标的的日 K 波段决策，**不做实盘、不做日内高频**；策略训练与简单回测为后续规划（未实现）。
 
 > 当前代码为多市场量化数据底座（初版）。AI 协作规则见 `AGENTS.md`（Claude 等自动读取 `CLAUDE.md`）；架构/红线/数据源见 `docs/ARCHITECTURE.md`、`docs/INVARIANTS.md`、`docs/DATA_SOURCES.md`。
 
@@ -10,7 +10,9 @@
 - **日 K 双表**：`bar_daily`（原始）+ `bar_adj_factor`（复权因子），前复权/后复权查询时计算
 - **白名单只进不出**：规则任务按市值指标只增不删；删除仅页面人工并记审计
 - **任务系统**：全人工触发（无例行调度）；staging 三段式入库（临时文件校验后单事务提交，断点可续）；并发上限 10、单任务 ≤10% CPU
-- **Web 全操作**：任务提交、数据浏览、质量扫描、审计日志；无密码（仅本机 127.0.0.1）
+- **派生数据层**：`derived_bar` 存日/周/月/季/年前复权行情（原始价、复权因子、锚点与版本冗余在行上），由「重建派生数据」人工任务全量重建；指标（MA/BOLL/MACD/KDJ/RSI + 自定义公式 DSL）按请求实时计算、不物化，口径对标富途
+- **数据消费**：`GET /api/derived/kline`（单标的对齐序列）、`GET /api/derived/export`（多标的 CSV，带版本元数据）、直接 SQL / pandas 读 `derived_bar`，供后续策略训练使用
+- **Web 全操作**：任务提交、数据浏览、K 线分析（ECharts 蜡烛图、周期/复权切换、主副图指标、看盘模板）、质量扫描、审计日志；无密码（仅本机 127.0.0.1）
 
 ## 快速开始
 
@@ -33,9 +35,10 @@ uv run python -m yafip.server
 3. 「白名单管理」→ 更新白名单（市值门槛，只进不出）或手工新增标的
 4. 「任务提交」→ 日K增量同步（首次从 2010 年回填）→ 之后每日增量
 5. 「数据浏览」按市场查原始/前复权/后复权行情
+6. 「K线分析」→「重建派生数据」（等任务完成后刷新）→ 选标的看日/周/月/季/年 K 线与指标；CSV 导出也在该页
 
 > ⚠️ 首次全量前建议**静置约 1 小时**：tushare 限频惩罚会把接口压到 1 次/小时。
-> 港美股（akshare）无需 token：白名单手工加标的（如 00700.HK / AAPL）→ 日K区间同步即可，样例已跑通。
+> 港美股（akshare）是本地 Python 库：无需 token、无 API 地址、无源级限频（配置页按数据源类型只显示适用字段；限频在「系统设置」统一配）。白名单手工加标的（如 00700.HK / AAPL）→ 日K区间同步即可，样例已跑通。
 > **A 股元数据只收录当前上市股票**（`stock_basic list_status='L'`，单次调用）：低积分账号该接口常被限到 1 次/小时，按 L/D/P 分 3 段拉取无法在单个任务内完成；退市/暂停上市待「分段抓取+断点落库」机制完善后再放开。
 > **增量不取“今天未收盘”的数据**：市场未收盘时增量截止到上一个自然日（避免盘中快照入库后被水位覆盖、永不重扫）；需要当天最终数据请在收盘后重跑增量或直接用日K区间同步。
 
@@ -52,7 +55,7 @@ uv run python -m yafip.server
 | 源 | 市场 | 说明 |
 |---|---|---|
 | tushare | A 股 | 需 token；日K/复权/市值/日历 |
-| akshare | 港股/美股 | 免 token；日K/指数/标的（日历由指数日K推导，未来日未知） |
+| akshare | 港股/美股 | 本地 Python 库，免 token / 无 API 地址 / 无源级限频；日K/指数/标的（日历由指数日K推导，未来日未知） |
 
 已知边界：A股 ETF/指数（如 513100、000688）与美股 VIX 的数据源接口待接入（schema 与资产类型分类已就位，但 A 股手工新增 ETF/基金/REITs/指数已被入口拦截）；港美股无市值接口，白名单靠手工维护。详见 `docs/DATA_SOURCES.md`。
 
@@ -61,7 +64,8 @@ uv run python -m yafip.server
 - 主键 `(market, symbol)`：CN_A（600519.SH / 688981.SH / 920045.BJ）、HK（00700.HK）、US（AAPL / QQQ）；CN_A 手工新增仅接受 tushare daily 实际覆盖的沪 6 / 深 00,30 / 北交所，其余（ETF/基金/REITs/指数）入口拒绝，见 `docs/INVARIANTS.md` I-23
 - 日期 `YYYY-MM-DD`；单位显式落库（CNY/手/千元、HKD/股/港元、USD/股/美元）
 - 增量水位 `sync_state`，与白名单内容解耦；指定同步（range）不推进水位；增量带显式 symbols 是部分抓取、也不推进整市场水位
-- 旧库（user_version<10）启动即报错并提示归档，不迁移
+- 旧库（user_version<10）启动即报错并提示归档，不迁移；当前 `user_version=11`
+- **日 K 增量后必须手动重建派生数据**：派生层不随抓取自动更新，页面与 `/api/derived/state` 会提示「已过期」；在「K线分析」点「重建派生数据」即可（全量清理 + 全量重算）
 
 ## 环境变量
 
@@ -88,4 +92,4 @@ uv run python -m yafip.cli stop
 
 提交代码时单测行覆盖率**强烈建议 ≥80%**（非强制）。测量：`uv run --with pytest-cov pytest --cov=yafip --cov-report=term-missing`。
 
-文档索引：`AGENTS.md`（AI 协作）· `docs/ARCHITECTURE.md`（架构）· `docs/INVARIANTS.md`（红线）· `docs/DATA_SOURCES.md`（数据源）· `docs/RUNBOOK.md`（排障/备份）。
+文档索引：`AGENTS.md`（AI 协作）· `docs/ARCHITECTURE.md`（架构）· `docs/INVARIANTS.md`（红线）· `docs/DATA_DICTIONARY.md`（字段口径）· `docs/DATA_SOURCES.md`（数据源）· `docs/RUNBOOK.md`（排障/备份）。

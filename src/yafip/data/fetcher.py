@@ -227,7 +227,7 @@ class Fetcher:
         """清单密度 sanity：跨年窗口内交易日数不应低于 150/年。
 
         用 dates 自身首尾（实际清单跨度）而非规划 start/end：增量的规划起点会回退到
-        data.start_date（2010-01-01），用它算跨度会把正常短清单误判成空洞。
+        data.start_date（2003-12-01），用它算跨度会把正常短清单误判成空洞。
         span < 1 年（日常增量）直接放行；三大市场常年 200+/年，150 为保守下限。
         """
         if len(dates) < 2:
@@ -288,7 +288,7 @@ class Fetcher:
         params: dict,
         today: str,
     ) -> tuple[str, str, list[str]]:
-        start_date = self.config.get_str("data.start_date", "2010-01-01")
+        start_date = self.config.get_str("data.start_date", "2003-12-01")
 
         if mode == "incremental":
             watermark = self.repo.sync_state_watermark(market)

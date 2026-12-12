@@ -9,8 +9,15 @@ from typing import Any
 
 from yafip.config import ConfigService
 from yafip.core.task_center import TaskCenter, TaskSpec
+from yafip.data.derived.params import plan_rebuild
 from yafip.data.executors import ExecutorRegistry, ensure_iso_date
 from yafip.data.market import MARKET_CN_A
+from yafip.data.tasks.derived import (
+    EXECUTOR as EXECUTOR_DERIVED,
+    HANDLER as HANDLER_DERIVED,
+    TASK_TYPE as TASK_TYPE_DERIVED,
+    make_rebuild_handler,
+)
 
 HANDLER_QUALITY = "data.quality"
 
@@ -74,10 +81,28 @@ class DataService:
         )
         return self.tasks.submit(spec)
 
+    # -- 派生层重建（辅助任务，直连提交；不进执行器注册表，避免出现在抓取表单） ------
+    def create_derived_rebuild(self, params: dict[str, Any] | None = None) -> str:
+        plan = plan_rebuild(params)  # 参数不合法直接 400，不进队列
+        payload = dict(params or {})
+        payload.setdefault("mode", "full")
+        spec = TaskSpec(
+            task_type=TASK_TYPE_DERIVED,
+            executor=EXECUTOR_DERIVED,
+            market=plan.market,
+            source="manual",
+            params=payload,
+            handler=HANDLER_DERIVED,
+            lock_key=_lock(TASK_TYPE_DERIVED, None),  # 全局唯一：同一时刻只允许一个重建
+        )
+        return self.tasks.submit(spec)
 
-def register_handlers(tasks: TaskCenter, fetcher, whitelist, quality) -> None:
+
+def register_handlers(tasks: TaskCenter, fetcher, whitelist, quality, derived=None) -> None:
     # 历史任务（handler=data.fetch / data.whitelist）retry 兼容；新任务走 tasks.*
     tasks.register("data.fetch", fetcher.run)
     tasks.register("data.whitelist", whitelist.recompute_handler)
     tasks.register(HANDLER_QUALITY, quality.scan)
+    if derived is not None:
+        tasks.register(HANDLER_DERIVED, make_rebuild_handler(derived))
 

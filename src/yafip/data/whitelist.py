@@ -65,7 +65,7 @@ class WhitelistService:
 
     # -- 配置 ---------------------------------------------------------------
     def config_view(self, market: str | None = None) -> dict:
-        threshold_wan = self.config.get_float("whitelist.threshold_wan", 500000.0)
+        threshold_wan = self.config.get_float("whitelist.threshold_wan", 2000000.0)
         return {
             "metric": LATEST_METRIC,
             "metric_label": METRIC_LABEL,
@@ -102,7 +102,7 @@ class WhitelistService:
         market = require_market(str(params.get("market") or "CN_A"))
         metric = str(params.get("metric") or LATEST_METRIC)
         op = str(params.get("op") or ">")
-        value = float(params.get("value") or self.config.get_float("whitelist.threshold_wan", 500000.0))
+        value = float(params.get("value") or self.config.get_float("whitelist.threshold_wan", 2000000.0))
         if metric != LATEST_METRIC or op != ">":
             raise WhitelistError("本期仅支持 total_mv > value 规则")
 

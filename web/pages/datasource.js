@@ -15,8 +15,8 @@
         if (!source) return;
         form.setFieldsValue({
           token: "",
-          api_url: source.api_url || "",
-          rpm_limit: source.rpm_limit || 0,
+          api_url: source.supports_api_url ? source.api_url || "" : "",
+          rpm_limit: source.supports_rpm ? source.rpm_limit || 0 : 0,
           enabled: source.enabled,
         });
       },
@@ -65,35 +65,48 @@
                 style=${{ marginBottom: 16 }}
                 message=${source.description}
                 description=${source.homepage
-                  ? html`<a href=${source.homepage} target="_blank" rel="noreferrer">打开官网 / 获取 token</a>`
+                  ? html`<a href=${source.homepage} target="_blank" rel="noreferrer">${source.requires_token ? "打开官网 / 获取 token" : "打开官网"}</a>`
                   : null}
               />
-              <${antd.Form.Item}
-                label="Token"
-                name="token"
-                rules=${source.requires_token ? (source.has_token ? [] : [{ required: true, message: "请输入 token" }]) : []}
-                extra=${!source.requires_token
-                  ? "该数据源免 token"
-                  : source.has_token
-                  ? "当前：" + source.token_masked + "（留空表示不修改）"
-                  : "必填；仅保存在本地 SQLite"}
-              >
-                <${antd.Input.Password} placeholder="粘贴 token" autoComplete="off" />
-              <//>
-              <${antd.Form.Item}
-                label="API 地址（可选）"
-                name="api_url"
-                extra="默认官方地址；仅在使用自定义网关时填写"
-              >
-                <${antd.Input} placeholder="https://api.tushare.pro" />
-              <//>
-              <${antd.Form.Item}
-                label="限频（次/分钟）"
-                name="rpm_limit"
-                extra="0 = 跟随系统设置 fetch.rpm（默认 120）"
-              >
-                <${antd.InputNumber} min=${0} max=${5000} style=${{ width: "100%" }} />
-              <//>
+              ${source.requires_token
+                ? html`<${antd.Form.Item}
+                    label="Token"
+                    name="token"
+                    rules=${source.has_token ? [] : [{ required: true, message: "请输入 token" }]}
+                    extra=${source.has_token
+                      ? "当前：" + source.token_masked + "（留空表示不修改）"
+                      : "必填；仅保存在本地 SQLite"}
+                  >
+                    <${antd.Input.Password} placeholder="粘贴 token" autoComplete="off" />
+                  <//>`
+                : null}
+              ${source.supports_api_url
+                ? html`<${antd.Form.Item}
+                    label="API 地址（可选）"
+                    name="api_url"
+                    extra="留空即使用官方地址；仅在使用自定义网关时填写"
+                  >
+                    <${antd.Input} placeholder="留空使用官方地址（https）" />
+                  <//>`
+                : null}
+              ${source.supports_rpm
+                ? html`<${antd.Form.Item}
+                    label="限频（次/分钟）"
+                    name="rpm_limit"
+                    extra="0 = 跟随系统设置 fetch.rpm（默认 120）"
+                  >
+                    <${antd.InputNumber} min=${0} max=${5000} style=${{ width: "100%" }} />
+                  <//>`
+                : null}
+              ${!source.requires_token && !source.supports_api_url && !source.supports_rpm
+                ? html`<${antd.Alert}
+                    type="success"
+                    showIcon
+                    style=${{ marginBottom: 16 }}
+                    message="本地 Python 库，无需连接参数"
+                    description="安装依赖即可使用；只需控制启用状态，限频在「系统设置」中统一配置。"
+                  />`
+                : null}
               <${antd.Form.Item} label="启用" name="enabled" valuePropName="checked">
                 <${antd.Switch} />
               <//>
@@ -155,6 +168,7 @@
         dataIndex: "has_token",
         width: 180,
         render: function (value, row) {
+          if (!row.requires_token) return html`<${antd.Tag}>免 token<//>`;
           return value
             ? html`<span className="mono">${row.token_masked}<//>`
             : html`<${antd.Tag} color="red">未配置<//>`;
@@ -163,7 +177,8 @@
       {
         title: "API 地址",
         dataIndex: "api_url",
-        render: function (value) {
+        render: function (value, row) {
+          if (row.supports_api_url === false) return html`<${antd.Tag}>不适用<//>`;
           return value ? html`<span className="mono">${value}<//>` : "默认";
         },
       },
@@ -171,7 +186,8 @@
         title: "限频",
         dataIndex: "rpm_limit",
         width: 110,
-        render: function (value) {
+        render: function (value, row) {
+          if (row.supports_rpm === false) return html`<${antd.Tag}>全局配置<//>`;
           return value ? value + " 次/分" : "跟随全局";
         },
       },
@@ -212,7 +228,7 @@
       <div>
         <${Y.PageHeader}
           title="数据源配置"
-          subtitle="维护每个数据源的连接参数与启停；token 仅存本地 SQLite，接口只返回脱敏值"
+          subtitle="维护各数据源的连接参数与启停；连接字段按数据源类型显示，token 仅存本地 SQLite，接口只返回脱敏值"
         />
 
         <${antd.Card}>
@@ -224,7 +240,7 @@
             dataSource=${items}
             pagination=${false}
           />
-          <div className="empty-note">当前已接入 tushare pro；新增数据源需在后台注册后出现在此列表。</div>
+          <div className="empty-note">当前已接入 tushare pro（A股）与 akshare（港美股）；新增数据源需在后台注册后出现在此列表。</div>
         <//>
 
         <${SourceEditor} source=${editing} onClose=${function () { setEditing(null); }} onSaved=${onSaved} />

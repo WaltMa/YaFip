@@ -144,3 +144,17 @@ def test_market_units():
     assert market_units("CN_A") == ("CNY", "手", "千元")
     assert market_units(MARKET_HK) == ("HKD", "股", "港元")
     assert market_units(MARKET_US) == ("USD", "股", "美元")
+
+
+def test_connection_uses_lightweight_probes(fake_ak, monkeypatch):
+    """连接测试必须秒级轻量探针；不得调 stock_us_name_sina 全量名单（900+ 页、分钟级）。"""
+    source = AkshareSource()
+    ak = sys.modules["akshare"]
+
+    def heavy_fail():
+        raise AssertionError("连接测试不应调用全量美股名单")
+
+    monkeypatch.setattr(ak, "stock_us_name_sina", heavy_fail)
+    result = source.test_connection()
+    assert result["ok"] is True
+    assert [s["name"] for s in result["steps"]] == ["stock_hk_hist", "stock_us_hist", "index_us_daily"]

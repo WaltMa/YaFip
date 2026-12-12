@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 from yafip.config import ConfigError
 from yafip.core.task_center import TaskError
 from yafip.data.base import DataSourceError
+from yafip.data.derived.errors import DerivedError
 from yafip.data.executors import ExecutorError
 from yafip.data.fetcher import FetchParamError
 from yafip.data.market import MarketError
@@ -28,6 +29,8 @@ ERRORS = {
     "2004": "TASK_NOT_RETRYABLE",
     "3001": "EXECUTOR_INVALID",
     "4001": "DATA_QUERY_RANGE_TOO_LARGE",
+    "4002": "DERIVED_NOT_BUILT",
+    "4003": "DERIVED_DATA_INVALID",
     "5001": "WHITELIST_INVALID",
     "5002": "MV_UNIT_MISMATCH",
     "6001": "MARKET_INVALID",
@@ -87,6 +90,7 @@ def install_error_handlers(app: FastAPI) -> None:
         DataSourceError,
         ExecutorError,
         FetchParamError,
+        DerivedError,
         MarketError,
         WhitelistError,
     ):

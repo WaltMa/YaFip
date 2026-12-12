@@ -55,6 +55,11 @@ METRIC_COLUMNS = ["symbol", "metric_key", "metric_value", "unit", "as_of_date"]
 _COMMIT_LOCK = threading.Lock()
 
 
+def commit_lock() -> threading.Lock:
+    """提交单写队列（I-14）：派生层等「长写事务」必须复用，避免与 staging 提交撞写锁。"""
+    return _COMMIT_LOCK
+
+
 class StagingError(ValueError):
     code = "7001"
     http_status = 400

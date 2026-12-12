@@ -45,7 +45,7 @@ def test_config_api(tmp_path):
     view = client.get("/api/whitelist/config").json()["data"]
     assert "enabled" not in view  # 兼容字段已下线
     assert view["metric"] == "total_mv"
-    assert view["threshold_yi"] == 50.0
+    assert view["threshold_yi"] == 200.0
 
     updated = client.put(
         "/api/whitelist/config",

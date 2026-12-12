@@ -168,18 +168,71 @@ const FIXTURES = [
   }],
   ["/datasources", { items: [
     { name: "tushare", title: "tushare pro", description: "A 股日 K", homepage: "https://tushare.pro",
-      requires_token: true, supports_test: true, implemented: true, token_masked: "123****cdef",
-      has_token: true, api_url: "https://api.tushare.pro", rpm_limit: 0, enabled: true,
+      requires_token: true, supports_api_url: true, supports_rpm: true, supports_test: true, implemented: true,
+      token_masked: "123****cdef", has_token: true, api_url: "https://api.tushare.pro/dataapi", rpm_limit: 0, enabled: true,
       last_test_at: null, last_test_ok: null, last_test_msg: "" },
     { name: "akshare", title: "akshare", description: "港美股日 K", homepage: "https://akshare.akfamily.xyz",
-      requires_token: false, supports_test: true, implemented: true, token_masked: "",
-      has_token: false, api_url: "", rpm_limit: 0, enabled: true, last_test_at: null, last_test_ok: null, last_test_msg: "" },
+      requires_token: false, supports_api_url: false, supports_rpm: false, supports_test: true, implemented: true,
+      token_masked: "", has_token: false, api_url: null, rpm_limit: null, enabled: true,
+      last_test_at: null, last_test_ok: null, last_test_msg: "" },
   ] }],
   ["/whitelist/config", { members: 88, as_of_date: "2026-11-19", computed_at: "2026-11-20T10:00:00",
                            threshold_wan: 500000, threshold_yi: 50, metric: "total_mv",
                            metric_label: "最新交易日总市值（万元）" }],
   ["/data/quality-issues", { items: [], total: 0 }],
   ["/data/coverage", [{ bucket: "2026", rows: 120, symbols: 3, first_date: "2026-01-02", last_date: "2026-12-04" }]],
+  // 派生层：形状对应 DerivedService.state_summary / kline / definitions / profiles
+  ["/derived/state", {
+    market: "CN_A", raw_rows: 1727665, raw_max_date: "2026-12-10",
+    built: true, stale: false, unbuilt: 0,
+    periods: {
+      D: { symbols: 682, rows: 1720000, stale: 0, unbuilt: 0, built_through: "2026-12-10",
+           last_built_at: "2026-12-12T21:00:00", data_version: "a1b2c3" },
+      W: { symbols: 682, rows: 360000, stale: 0, unbuilt: 0, built_through: "2026-12-10",
+           last_built_at: "2026-12-12T21:00:00", data_version: "a1b2c3" },
+      M: { symbols: 682, rows: 84000, stale: 0, unbuilt: 0, built_through: "2026-12-10",
+           last_built_at: "2026-12-12T21:00:00", data_version: "a1b2c3" },
+      Q: { symbols: 682, rows: 28000, stale: 0, unbuilt: 0, built_through: "2026-12-10",
+           last_built_at: "2026-12-12T21:00:00", data_version: "a1b2c3" },
+      Y: { symbols: 682, rows: 7200, stale: 0, unbuilt: 0, built_through: "2026-12-10",
+           last_built_at: "2026-12-12T21:00:00", data_version: "a1b2c3" },
+    },
+  }],
+  ["/derived/kline", {
+    market: "CN_A", symbol: "600519.SH", period: "D", adj_mode: "qfq",
+    data_version: "a1b2c3", built_at: "2026-12-12T21:00:00",
+    stale: false, indicator_start: "2005-01-01",
+    items: [
+      { bar_date: "2024-01-02", open: 1700.1, high: 1720.0, low: 1690.0, close: 1715.0,
+        pre_close: 1695.0, change: 20.0, pct_chg: 1.18, vol: 30000, amount: 510000,
+        is_partial: 0, adj_factor: 12.34 },
+      { bar_date: "2024-01-03", open: 1715.0, high: 1718.0, low: 1700.0, close: 1702.0,
+        pre_close: 1715.0, change: -13.0, pct_chg: -0.76, vol: 28000, amount: 480000,
+        is_partial: 0, adj_factor: 12.34 },
+    ],
+    indicator_series: {
+      ma5: [null, 1701.2],
+      ma10: [null, 1702.4],
+      ma20: [null, 1703.6],
+      ma60: [null, 1704.8],
+      ma250: [null, 1705.0],
+      vol_ma: [null, 29000],
+    },
+  }],
+  ["/derived/indicators", { items: [
+    { id: "builtin.MA", kind: "MA", name: "均线", panel: "main", outputs: ["ma"],
+      param_schema: { N: { min: 5, max: 250, default: 20, int: true } }, defaults: { N: 20 }, builtin: true },
+    { id: "builtin.BOLL", kind: "BOLL", name: "布林带", panel: "main", outputs: ["upper", "mid", "lower"],
+      param_schema: { N: { min: 5, max: 250, default: 20, int: true }, K: { min: 0.1, max: 5, default: 2, int: false } },
+      defaults: { N: 20, K: 2 }, builtin: true },
+    { id: "cust_1", kind: "CUSTOM", name: "乖离率", panel: "main", enabled: 1,
+      expr: "CLOSE/MA(CLOSE,20)-1", param_schema_json: {}, default_params_json: {}, builtin: false },
+  ] }],
+  ["/derived/profiles", { items: [
+    { id: "prof_1", name: "默认日线", market: "CN_A", period: "D", adj_mode: "qfq",
+      main_json: [{ id: "ma5", kind: "MA", params: { N: 5 }, visible: true }],
+      sub_json: [{ id: "sub", kind: "MACD" }], is_default: true },
+  ] }],
   ["/tasks/", {
     id: "abc1234567890abcdef", task_type: "bars.incremental", executor: "tushare.bars.incremental",
     market: "CN_A", source: "manual", status: "SUCCESS", progress: 100, stage: "完成",
@@ -232,6 +285,7 @@ const pageFiles = [
   "datasource",
   "fetch",
   "explore",
+  "kline",
   "quality",
   "whitelist",
   "tasks",
@@ -324,6 +378,127 @@ if (coverageTable) {
 }
 
 // ---------------------------------------------------------------------
+// Task 10 契约断言：K 线分析页
+// ---------------------------------------------------------------------
+function childrenText(entry) {
+  if (!entry || !entry.children) return "";
+  return entry.children
+    .map(function (child) { return typeof child === "string" || typeof child === "number" ? String(child) : ""; })
+    .join("");
+}
+function buttonWith(text) {
+  return rendered.find(function (r) { return r.name === "antd.Button" && childrenText(r).indexOf(text) >= 0; });
+}
+function segmentedWith(values) {
+  return rendered.find(function (r) {
+    if (r.name !== "antd.Segmented" || !Array.isArray(r.props.options)) return false;
+    const own = r.props.options.map(function (o) { return o.value; });
+    return values.every(function (v) { return own.indexOf(v) >= 0; });
+  });
+}
+
+if (!Y.pages.data_kline || !Y.klineChart) {
+  fail("kline.js 应注册 Y.pages.data_kline 并暴露 Y.klineChart 契约常量");
+} else {
+  const chart = Y.klineChart;
+
+  // 周期 / 复权 / 副图切换
+  if (!segmentedWith(["D", "W", "M", "Q", "Y"])) fail("K线页周期切换应含 D/W/M/Q/Y");
+  if (!segmentedWith(["raw", "qfq", "hfq"])) fail("K线页复权切换应含 raw/qfq/hfq");
+  if (!segmentedWith(["VOL", "MACD", "KDJ", "RSI"])) fail("K线页副图切换应含成交量/MACD/KDJ/RSI");
+
+  // 默认 MA 参数与指标请求
+  const expectedMa = [5, 10, 15, 20, 30, 60, 120, 250];
+  if (JSON.stringify(chart.MA_DEFAULTS) !== JSON.stringify(expectedMa)) {
+    fail("默认 MA 参数应为 5/10/15/20/30/60/120/250，实际 " + JSON.stringify(chart.MA_DEFAULTS));
+  }
+  const mainDefault = chart.defaultMain();
+  const mainNs = mainDefault.map(function (i) { return i.params && i.params.N; });
+  if (JSON.stringify(mainNs) !== JSON.stringify(expectedMa)) {
+    fail("默认主图指标实例应为 MA5/10/15/20/30/60/120/250，实际 " + JSON.stringify(mainNs));
+  }
+  const request = chart.indicatorRequest(mainDefault, "VOL");
+  const requestNs = request.filter(function (i) { return i.kind === "MA"; }).map(function (i) { return i.params.N; });
+  if (JSON.stringify(requestNs) !== JSON.stringify(expectedMa)) fail("指标请求应带上全部默认 MA 实例");
+  if (!request.some(function (i) { return i.id === "vol_ma" && i.kind === "VOL_MA"; })) {
+    fail("指标请求应包含成交量均线 vol_ma");
+  }
+  if (chart.indicatorRequest(mainDefault, "MACD").slice(-1)[0].kind !== "MACD") {
+    fail("切换到 MACD 副图时指标请求应带 MACD 实例");
+  }
+
+  // 涨红跌绿与图表配置（用 /derived/kline fixture 驱动真实 buildOption）
+  if (chart.COLORS.up !== "#f5222d" || chart.COLORS.down !== "#52c41a") {
+    fail("K线页应为涨红跌绿（#f5222d / #52c41a）");
+  }
+  const fixture = FIXTURES.find(function (pair) { return pair[0] === "/derived/kline"; })[1];
+  const option = chart.buildOption(fixture.items, fixture.indicator_series, mainDefault, "VOL");
+  const candle = option.series.find(function (s) { return s.type === "candlestick"; });
+  if (!candle || candle.itemStyle.color !== chart.COLORS.up || candle.itemStyle.color0 !== chart.COLORS.down) {
+    fail("蜡烛图 itemStyle 应使用涨红跌绿配色");
+  }
+  if (option.animation !== false) fail("K线图应关闭动画（animation:false）");
+  if (!Array.isArray(option.dataZoom) || !option.dataZoom.some(function (z) { return z.type === "inside"; }) ||
+      !option.dataZoom.some(function (z) { return z.type === "slider"; })) {
+    fail("K线图应同时有 inside 与 slider 缩放");
+  }
+  if (!option.tooltip || option.tooltip.axisPointer.type !== "cross") fail("K线图应启用十字光标");
+  if (!option.axisPointer || !option.axisPointer.link) fail("K线图主副图十字光标应联动");
+  const volume = option.series.find(function (s) { return s.name === "成交量"; });
+  if (!volume || volume.data[0].itemStyle.color !== chart.COLORS.up ||
+      volume.data[1].itemStyle.color !== chart.COLORS.down) {
+    fail("成交量柱也应按涨跌着色（涨红跌绿）");
+  }
+}
+
+// 重建 / 导出 / 指标抽屉入口
+if (!buttonWith("重建派生数据")) fail("K线页应提供「重建派生数据」入口");
+if (!buttonWith("导出 CSV")) fail("K线页应提供「导出 CSV」入口");
+if (!rendered.some(function (r) { return r.name === "antd.Drawer" && r.props.title === "指标设置与看盘模板"; })) {
+  fail("K线页应渲染指标设置抽屉");
+}
+if (!buttonWith("校验表达式") || !buttonWith("保存指标")) fail("指标抽屉应提供自定义指标的校验与保存入口");
+
+// ---------------------------------------------------------------------
+// Task 11 契约断言：指标面板与看盘模板
+// ---------------------------------------------------------------------
+if (Y.klineChart) {
+  const chart = Y.klineChart;
+  const subParams = chart.defaultSubParams();
+  if (!subParams.MACD || subParams.MACD.fast !== 12 || subParams.MACD.slow !== 26 || subParams.MACD.signal !== 9) {
+    fail("副图 MACD 默认参数应为 12/26/9");
+  }
+  if (!subParams.KDJ || subParams.KDJ.N !== 9) fail("副图 KDJ 默认参数 N 应为 9");
+  if (!subParams.RSI || subParams.RSI.N1 !== 6 || subParams.RSI.N2 !== 12 || subParams.RSI.N3 !== 24) {
+    fail("副图 RSI 默认参数应为 6/12/24");
+  }
+  if (!subParams.VOL_MA || subParams.VOL_MA.N !== 5) fail("成交量均线默认参数 N 应为 5");
+  const withSub = chart.indicatorRequest(chart.defaultMain(), "MACD", subParams);
+  const subInstance = withSub.find(function (i) { return i.id === "sub"; });
+  if (!subInstance || subInstance.kind !== "MACD" || !subInstance.params || subInstance.params.fast !== 12) {
+    fail("副图指标参数应随 /derived/kline 请求传给后端");
+  }
+  if (chart.indicatorRequest(chart.defaultMain(), "VOL", subParams, false)
+      .some(function (i) { return i.kind === "VOL_MA"; })) {
+    fail("成交量均线停用时不应再请求该指标实例");
+  }
+  if (chart.indicatorRequest(chart.defaultMain(), "VOL", subParams)
+      .some(function (i) { return i.id === "sub"; })) {
+    fail("副图为成交量时不该请求副图指标实例");
+  }
+  // 面板与模板入口
+  if (!buttonWith("添加均线") || !buttonWith("添加 BOLL")) fail("指标面板应能新增主图指标实例");
+  if (!rendered.some(function (r) { return r.name === "antd.Select" && r.props.placeholder === "看盘模板"; })) {
+    fail("控制栏应提供看盘模板加载入口");
+  }
+  if (!buttonWith("保存为模板")) fail("指标面板应提供模板保存入口");
+  if (!buttonWith("校验表达式")) fail("指标面板应提供 dry-run 校验入口");
+  if (!rendered.some(function (r) { return r.name === "antd.InputNumber" && r.props.min === 5 && r.props.max === 250; })) {
+    fail("主图 MA 参数编辑应限制 5–250");
+  }
+}
+
+// ---------------------------------------------------------------------
 // 源码级回归守卫：修复过的前端字段引用不允许回退
 // ---------------------------------------------------------------------
 function readPage(name) {
@@ -346,6 +521,9 @@ if (exploreSrc.indexOf("港元") < 0 || exploreSrc.indexOf("美元") < 0) {
 
 const datasourceSrc = readPage("datasource");
 if (datasourceSrc.indexOf("requires_token") < 0) fail("datasource.js 应使用 requires_token 判定 Token 必填");
+if (datasourceSrc.indexOf("supports_api_url") < 0) fail("datasource.js 应按 supports_api_url 判定是否渲染 API 地址字段");
+if (datasourceSrc.indexOf("supports_rpm") < 0) fail("datasource.js 应按 supports_rpm 判定是否渲染源级限频字段");
+if (datasourceSrc.indexOf("https://api.tushare.pro") >= 0) fail("datasource.js 不应写死 tushare API 地址作为通用 placeholder");
 
 const qualitySrc = readPage("quality");
 if (qualitySrc.indexOf("akshare.bars.range") < 0) fail("quality.js 一键补缺应按市场选 akshare.bars.range");
@@ -355,6 +533,28 @@ if (whitelistSrc.indexOf("disabled=${market !== \"CN_A\"}") < 0) fail("whitelist
 
 const fetchSrc = readPage("fetch");
 if (fetchSrc.indexOf("props.onChange") < 0) fail("fetch.js FieldControl 应透传 value/onChange");
+
+// Task 10：页面接入与任务筛选
+const indexSrc = fs.readFileSync(path.join(ROOT, "web/index.html"), "utf8");
+if (indexSrc.indexOf('./pages/kline.js') < 0) fail("index.html 应引入 pages/kline.js");
+if (indexSrc.indexOf('./pages/explore.js') > indexSrc.indexOf('./pages/kline.js')) {
+  fail("index.html 应在 explore.js 之后引入 kline.js");
+}
+const appSrc = fs.readFileSync(path.join(ROOT, "web/app.js"), "utf8");
+if (appSrc.indexOf('"data/kline": { page: "data_kline"') < 0) fail("app.js 应注册 data/kline 路由");
+if (appSrc.indexOf('key: "data/kline"') < 0) fail("app.js 菜单应包含 K线分析入口");
+const tasksSrc = readPage("tasks");
+if (tasksSrc.indexOf('value: "derived.rebuild"') < 0) fail("tasks.js 任务类型筛选应包含 derived.rebuild");
+
+// Task 11：自定义指标与 dry-run 必须走后端接口
+const klineSrc = readPage("kline");
+if (klineSrc.indexOf("/derived/indicators/dry-run") < 0) fail("kline.js 应调用 dry-run 校验表达式");
+if (klineSrc.indexOf("def_id") < 0) fail("kline.js 自定义指标应通过 def_id 引用定义");
+if (klineSrc.indexOf("/derived/profiles") < 0) fail("kline.js 应接入看盘模板接口");
+// 图表容器条件渲染：echarts.init 的 effect 必须跟随容器挂载条件，不能用 [] 只跑一次
+if (klineSrc.indexOf("[symbol, notBuilt]") < 0) {
+  fail("kline.js 的 echarts 初始化 effect 依赖应包含 [symbol, notBuilt]，否则选中标的后 K 线区域空白");
+}
 
 if (failures) {
   process.exit(1);

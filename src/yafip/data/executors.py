@@ -99,7 +99,7 @@ def _schema_whitelist_rule() -> dict:
         },
         "value": {
             "key": "value", "label": "门槛（万元）", "type": "number", "required": True,
-            "min": 1, "default": 500000, "help": "如 100 亿 = 1000000 万元",
+            "min": 1, "default": 2000000, "help": "如 100 亿 = 1000000 万元",
         },
     }
 

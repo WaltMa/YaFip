@@ -9,6 +9,8 @@
 | tushare | CN_A | 需要 | `daily` | `stock_basic`（仅股票） | `trade_cal(SSE)` | `adj_factor` → FACTOR | `daily_basic` → instrument_metric |
 | akshare | HK/US | 无需 | Sina 系列 | `stock_hk_spot_sina` / `stock_us_name_sina` | 由指数日K推导 | 无 → NONE/1.0 | 无（白名单手工） |
 
+akshare 是本地 Python 库（`import akshare as ak` 直接调接口）：没有 token、没有服务端点、没有源级限频概念——配置页对这类源只显示「启用」开关，限频走全局 `fetch.rpm`/`fetch.meta_rpm`。文档里的代理/访问令牌属于另一个项目 AKTools（把 akshare 包装成 HTTP 服务），本项目未使用。源能力标记在 `registry.py` 的 `requires_token` / `supports_api_url` / `supports_rpm`，由 `routes_datasource` 序列化到配置页。
+
 日历口径：tushare `trade_cal` 返回全自然日（dense），单次最多约 6000 行 → 按 10 年分段、每段成功后立即落库；akshare 指数日K只返回开市日（sparse），相邻开市日间隔 >31 自然日视为空洞。缺窗补齐与水位密度守卫见 `INVARIANTS.md` I-22。
 
 CN_A 日 K 覆盖事实：tushare `daily` 按 `trade_date` 返回全市场，实测只含沪 6xxxxx、深 00/30xxxx、全部北交所代码；ETF/LOF/REITs（50/52/15/16/18 段）与指数不在返回中。白名单手工新增据此正向放行（沪 6 / 深 00,30 / BJ，其余拒绝），见 `INVARIANTS.md` I-23；`infer_asset_type` 的代码段分类只用于 `instrument.asset_type` 标注，不作门禁依据（对 501/508/526/180 等基金/REITs 段有漏判）。tushare 客户端默认请求地址为 `https://api.tushare.pro/dataapi`，无条件覆盖库内明文 http 默认值；官方地址缺 `/dataapi` 会被拼成 `/daily` 而返回空数据。
@@ -31,7 +33,7 @@ CN_A 日 K 覆盖事实：tushare `daily` 按 `trade_date` 返回全市场，实
 ## 4. 扩展一个新数据源（步骤）
 
 1. 实现 `DataSource`（`data/base.py` 契约，方法均带 `market`；`get_daily(market, date, symbols=None)`）；
-2. `data/registry.py` SOURCES 登记（数据源配置页可见；免 token 的 `requires_token=False`）；
+2. `data/registry.py` SOURCES 登记（数据源配置页可见；按能力设置 `requires_token` / `supports_api_url` / `supports_rpm`，本地库型源三者皆 False 即只显示「启用」）；
 3. `data/executors.py` 注册 `ExecutorSpec(name, task_type, source, markets, handler, params_schema, implemented)`（**1 executor = 1 task_type**）；
 4. `data/tasks/handlers.py` 装配 handler（按 source 绑定独立 Fetcher）；
 5. `server.py build_context` 接入源实例；`routes_datasource` 按名解析（`ctx.source` / `ctx.akshare_source`）；

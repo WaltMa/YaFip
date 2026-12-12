@@ -5,7 +5,7 @@
 
 ## 1. 项目定位
 
-- 本地多市场日 K 量化数据底座（A 股优先），面向优质标的的日 K 波段决策；支持数据查询、多源抓取、白名单、异步任务、审计；策略/回测为后续规划（未实现）。
+- 本地多市场日 K 量化数据底座（A 股优先），面向优质标的的日 K 波段决策；支持数据查询、多源抓取、白名单、异步任务、审计、**派生数据层（多周期前复权行情 + 实时指标）与 K 线分析页**；策略/回测为后续规划（未实现）。
 - **不做**：实盘接入/下单（永久不做）、日内/高频、长期投研分析、例行任务（全部人工触发，无调度器）、多用户/鉴权/密码。
 
 ## 2. 命令
@@ -27,8 +27,8 @@ src/yafip/
   bootstrap.py         # 建库/版本守卫/迁移脚手架（initialize）
   config.py            # 配置（app_config 持久化；DEFAULTS/VALIDATORS/REMOVED_KEYS）
   runtime.py context.py
-  api/                 # 路由层：routes_{dataquery,datasource,executors,fetch,overview,system,task,whitelist} + deps/responses
-  core/                # db.py(线程本地连接+tx) schema.sql(13表权威DDL) task_center.py(状态机+限流+成功回调) audit.py sse.py lifecycle.py cancel_token.py
+  api/                 # 路由层：routes_{dataquery,datasource,executors,fetch,overview,system,task,whitelist,derived} + deps/responses
+  core/                # db.py(线程本地连接+tx) schema.sql(19表权威DDL,user_version=11) task_center.py(状态机+限流+成功回调) audit.py sse.py lifecycle.py cancel_token.py
   data/
     market.py          # 市场常量/符号规范化/infer_asset_type
     base.py            # DataSource 抽象 + 源侧列契约（ts_code…）
@@ -36,8 +36,9 @@ src/yafip/
     staging.py         # created→validated→applied 状态机 + 校验器 + 单事务提交 + 复用/保留 + 原子manifest/成功后清理
     executors.py       # ExecutorSpec/Registry（扩展点）+ build_default_registry
     registry.py        # 数据源元数据注册表（数据源配置页与 API 校验的唯一来源）
-    service.py         # DataService.submit（注册中心校验；注入 market/executor 到 params）
-    tasks/             # handler：meta_sync_all/symbols、whitelist_update、bars_incremental/range（handlers.py 装配，按 source 绑定 Fetcher）
+    service.py         # DataService.submit（注册中心校验；注入 market/executor 到 params）+ create_quality_scan / create_derived_rebuild（辅助任务直连提交）
+    derived/           # 派生层：adjuster/aggregate(前复权与D/W/M/Q/Y) · indicators/dsl(富途口径指标与受限DSL) · state(指纹/版本) · repository(只读快照+单事务写入) · service(重建编排/取数/导出) · params · definitions
+    tasks/             # handler：meta_sync_all/symbols、whitelist_update、bars_incremental/range（handlers.py 装配，按 source 绑定 Fetcher）；derived.py 为 derived.rebuild handler
       policy.py        # 复权策略、市场单位、市场本地收盘判定
       meta.py          # 元数据同步 handler（validated 单元复用）
     fetcher.py         # 水位增量/区间抓取编排（复用三分支）
@@ -48,7 +49,7 @@ src/yafip/
     migrations.py      # 最小版本化迁移脚手架
 web/                   # 零构建 UMD 前端（app.js + pages/*.js + vendor/）
 tests/                 # pytest + frontend_smoke.js
-docs/                  # 本文档 + ARCHITECTURE + INVARIANTS + DATA_SOURCES
+docs/                  # 本文档 + ARCHITECTURE + INVARIANTS + DATA_DICTIONARY + DATA_SOURCES
 data/                  # 运行时 DB/日志/staging（gitignore 根级锚定 /data/ /logs/，勿改动）
 ```
 
@@ -56,15 +57,15 @@ data/                  # 运行时 DB/日志/staging（gitignore 根级锚定 /d
 
 - 日期 `YYYY-MM-DD`；时间戳用 `core/db.now_iso()`；**日志/message/UI 一律中文**。
 - 统一主键 `(market, symbol)`；`market ∈ {CN_A, HK, US}`；symbol 规范化只发生在 executor 边界（`data/market.py`）；`ts_code` 是源侧字段，不是主键。
-- **入库铁律**：行情/元数据必须走 `staging → validate → commit` 三段式（`data/staging.py`）；禁止直接 INSERT/UPDATE 行情表。白名单/任务/审计等非行情表可直写。
-- 任务模型：`task_type × executor`；executor 在 `data/executors.py` 注册（**一个 executor 只绑 1 个 task_type**）；handler 名 = `tasks.*`（tushare）/ `tasks_ak.*`（akshare），在 `data/tasks/handlers.py` 装配；提交经 `DataService.submit`（校验不符 400，不进队列）。
+- **入库铁律**：行情/元数据必须走 `staging → validate → commit` 三段式（`data/staging.py`）；禁止直接 INSERT/UPDATE 行情表。白名单/任务/审计等非行情表可直写。**例外见 I-24**：派生表 `derived_bar`/`derived_state` 不属 I-01 的原始行情表，只由 `derived.rebuild` 人工任务全量重建写入，且复用 `staging.commit_lock()` 单写队列；禁止写回原始层，指标一律实时算不物化。
+- 任务模型：`task_type × executor`；executor 在 `data/executors.py` 注册（**一个 executor 只绑 1 个 task_type**）；handler 名 = `tasks.*`（tushare）/ `tasks_ak.*`（akshare），在 `data/tasks/handlers.py` 装配；提交经 `DataService.submit`（校验不符 400，不进队列）。**辅助任务例外**：`quality.scan` / `derived.rebuild` 不经注册中心，由 `DataService.create_*` 直连 `TaskCenter.submit`，handler 名为 `data.*`（避免出现在「任务提交」表单），仍为 `source="manual"` 人工触发（I-09）。
 - 增量水位 `sync_state(market, dataset, scope='WHITELIST')`：整次成功才推进；`bars.range/full/repair` 永不推进；水位与白名单内容解耦。
 - 复用/保留语义见 `docs/INVARIANTS.md` I-01~I-04（VALIDATED 状态必须被使用、复用按 task_type/executor/symbols 隔离、incremental 保留到水位覆盖）。
 - 交易日历按缺失窗口补齐、水位推进前做密度守卫，见 I-22：`tushare` 10 年分段逐段落库，`fetcher._ensure_calendar` 只拉空洞；跨年清单密度 <150 交易日/年时不推进水位并写任务 message。
 - CN_A 手工新增白名单按 daily 实际覆盖正向放行（沪 6 / 深 00,30 / 全部 BJ），其余 ETF/基金/REITs/指数入口拒绝，见 I-23；`infer_asset_type` 只做 `instrument.asset_type` 标注，不作门禁依据。
 - 错误：业务异常带 `code` + `http_status`，挂到 `api/responses.install_error_handlers`（错误码见 ARCHITECTURE §错误码）。
 - 配置：新键进 `config.DEFAULTS` + `VALIDATORS`；`datasource.*` 只经「数据源配置」页读写（/api/config 过滤、拒绝 set_many）。
-- 迁移：`migrations.py` 最小脚手架（按 user_version 推进）；schema 变更=新迁移；旧库（`user_version < 10`）由 `init_schema` 版本守卫**直接报错并提示归档**，不迁移。
+- 迁移：`migrations.py` 最小脚手架（按 user_version 推进，当前 `user_version=11`，v11 为空操作占位）；schema 变更=新迁移；旧库（`user_version < 10`）由 `init_schema` 版本守卫**直接报错并提示归档**，不迁移；v10 库启动时原地建新表并升到 11。
 - 前端：零构建 UMD（React 18 + antd 5 + htm），页面注册到 `Y.pages`，路由在 `web/app.js` ROUTES；接口经 `Y.api`。
 
 ## 5. DO NOT 清单
@@ -91,6 +92,7 @@ data/                  # 运行时 DB/日志/staging（gitignore 根级锚定 /d
 
 - `README.md` — 给人看的快速说明（启动/首次使用/边界）
 - `docs/ARCHITECTURE.md` — 当前代码架构（分层/表/任务生命周期/扩展点）
-- `docs/INVARIANTS.md` — 红线清单（验收对照）
+- `docs/INVARIANTS.md` — 红线清单（验收对照，含派生层写入边界 I-24）
+- `docs/DATA_DICTIONARY.md` — 数据字典（字段口径、枚举、派生层指纹）
 - `docs/DATA_SOURCES.md` — 数据源接口摸底与扩展指南（新增数据源先读它）
 - `docs/RUNBOOK.md` — 排障手册（症状→诊断→处置；备份/恢复、限频惩罚、staging 异常）

@@ -62,6 +62,13 @@ def test_list_masks_token_and_includes_meta(tmp_path):
     ak = items[1]
     assert ak["name"] == "akshare"
     assert ak["requires_token"] is False
+    # akshare 是本地 Python 库：无 token、无服务端点、无源级限频
+    assert ak["supports_api_url"] is False
+    assert ak["supports_rpm"] is False
+    assert ak["api_url"] is None
+    assert ak["rpm_limit"] is None
+    assert items[0]["supports_api_url"] is True
+    assert items[0]["supports_rpm"] is True
 
 
 def test_save_and_clear_optional_fields(tmp_path):
@@ -88,6 +95,36 @@ def test_save_and_clear_optional_fields(tmp_path):
     assert row["api_url"] is None
     assert row["rpm_limit"] is None
     assert row["enabled"] == 0
+
+
+def test_akshare_ignores_tushare_only_connection_fields(tmp_path):
+    """akshare 无 token/端点/源级限频：即使请求携带也忽略，不落库、不被白名单校验拦。"""
+    db = make_db(tmp_path)
+    client, repo = make_client(db)
+
+    response = client.put(
+        "/api/datasources/akshare",
+        json={
+            "token": "should-not-store",
+            "api_url": "http://evil.example/gateway",  # 若校验误用会 400
+            "rpm_limit": 55,
+            "enabled": True,
+        },
+    )
+    assert response.status_code == 200
+    row = repo.get_datasource("akshare")
+    assert row.get("token") in (None, "")
+    assert row.get("api_url") in (None, "")
+    assert row.get("rpm_limit") is None
+    assert row.get("enabled") == 1
+
+    # 已存在的脏配置也不对外暴露
+    repo.save_datasource("akshare", token="legacy", api_url="https://legacy.example", rpm_limit=99)
+    item = client.get("/api/datasources").json()["data"]["items"][1]
+    assert item["has_token"] is False
+    assert item["token_masked"] == ""
+    assert item["api_url"] is None
+    assert item["rpm_limit"] is None
 
 
 def test_unknown_source_returns_404(tmp_path):

@@ -161,11 +161,12 @@
       { value: "bars.incremental", label: "日K增量同步" },
       { value: "bars.range", label: "日K区间同步" },
       { value: "quality.scan", label: "质量扫描" },
+      { value: "derived.rebuild", label: "派生数据重建" },
     ];
 
     return html`
       <div>
-        <${Y.PageHeader} title="任务列表" subtitle="元数据 / 白名单 / 日K / 质量扫描 全部在此（实时刷新）" />
+        <${Y.PageHeader} title="任务列表" subtitle="元数据 / 白名单 / 日K / 质量扫描 / 派生数据重建 全部在此（实时刷新）" />
 
         <${antd.Tabs}
           activeKey=${tab}

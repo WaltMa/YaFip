@@ -32,9 +32,12 @@ def seed_metrics(db, repo, as_of: str = AS_OF):
         repo.upsert_instrument_metric(MARKET, symbol, "total_mv", value, unit="万元", as_of_date=as_of, source="tushare")
 
 
-def setup_service(tmp_path, with_metrics: bool = True):
+def setup_service(tmp_path, with_metrics: bool = True, pin_threshold: bool = True):
     db = make_db(tmp_path)
     config = ConfigService(db)
+    if pin_threshold:
+        # 逻辑测试固定门槛 50 亿，与 DEFAULTS 解耦
+        config.set_many({"whitelist.threshold_wan": "500000.0"})
     repo = Repository(db)
     audit = AuditService(db)
     source = FakeSource()
@@ -46,12 +49,12 @@ def setup_service(tmp_path, with_metrics: bool = True):
 
 
 def test_config_defaults_and_update(tmp_path):
-    db, config, repo, service = setup_service(tmp_path)
+    db, config, repo, service = setup_service(tmp_path, pin_threshold=False)
 
     view = service.config_view(MARKET)
     assert view["metric"] == "total_mv"
-    assert view["threshold_wan"] == 500000.0
-    assert view["threshold_yi"] == 50.0
+    assert view["threshold_wan"] == 2000000.0
+    assert view["threshold_yi"] == 200.0
 
     updated = service.update_config({"threshold_yi": 60})
     assert updated["threshold_wan"] == 600000.0

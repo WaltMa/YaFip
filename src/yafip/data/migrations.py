@@ -28,8 +28,17 @@ def migrate_base_v10(db: Database) -> None:
         conn.execute("PRAGMA user_version = 10")
 
 
+def migrate_derived_v11(db: Database) -> None:
+    """v11 占位迁移：派生数据层 6 张表由 schema.sql 的幂等 DDL 创建。
+
+    现有 v10 库启动时先执行 schema.sql（建新表并把 user_version 置为 11），
+    再应用本迁移；没有需要搬迁的数据，保持空操作以保证幂等。
+    """
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[Database], None]]] = [
     (10, "migrate_base_v10", migrate_base_v10),
+    (11, "migrate_derived_v11", migrate_derived_v11),
 ]
 
 

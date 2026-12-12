@@ -21,6 +21,7 @@ from yafip import __version__, runtime
 from yafip.api import (
     routes_dataquery,
     routes_datasource,
+    routes_derived,
     routes_executors,
     routes_fetch,
     routes_overview,
@@ -37,6 +38,8 @@ from yafip.core.lifecycle import GracefulStop
 from yafip.core.sse import SSEBroker
 from yafip.core.task_center import TaskCenter
 from yafip.data.akshare_source import AkshareSource
+from yafip.data.derived.repository import DerivedRepository
+from yafip.data.derived.service import DerivedService
 from yafip.data.executors import build_default_registry
 from yafip.data.fetcher import Fetcher
 from yafip.data.quality import QualityService
@@ -100,9 +103,11 @@ def build_context(root: Path) -> AppContext:
     fetcher = Fetcher(db, repo, config, source, whitelist, staging)
     ak_fetcher = Fetcher(db, repo, config, akshare_source, whitelist, staging)
     quality = QualityService(db, repo, config, whitelist)
+    # 派生层：复权/聚合/指标的读写与 derived.rebuild 任务
+    derived = DerivedService(db, DerivedRepository(db), audit)
     executors = build_default_registry()
     data_service = DataService(tasks, executors, config)
-    register_handlers(tasks, fetcher, whitelist, quality)
+    register_handlers(tasks, fetcher, whitelist, quality, derived)
     # /：任务 handler 按执行器注册表驱动（tushare A股 + akshare 港美股）
     for name, fn in build_task_handlers(
         config=config, repo=repo, source=source, staging=staging,
@@ -133,6 +138,7 @@ def build_context(root: Path) -> AppContext:
         data=data_service,
         executors=executors,
         staging=staging,
+        derived=derived,
     )
 
 
@@ -220,6 +226,7 @@ def create_app(root: Path) -> FastAPI:
         routes_executors,
         routes_task,
         routes_system,
+        routes_derived,
     ):
         app.include_router(module.router)
 

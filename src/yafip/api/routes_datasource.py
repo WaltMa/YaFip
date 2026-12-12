@@ -57,19 +57,22 @@ def _require_source(name: str) -> SourceMeta:
 
 def _serialize(meta: SourceMeta, row: dict | None) -> dict:
     row = row or {}
-    token = str(row.get("token") or "")
+    token = str(row.get("token") or "") if meta.requires_token else ""
     return {
         "name": meta.name,
         "title": meta.title,
         "description": meta.description,
         "homepage": meta.homepage,
         "requires_token": meta.requires_token,
+        "supports_api_url": meta.supports_api_url,
+        "supports_rpm": meta.supports_rpm,
         "supports_test": meta.supports_test,
         "implemented": meta.implemented,
         "token_masked": _mask(token),
         "has_token": bool(token),
-        "api_url": row.get("api_url"),
-        "rpm_limit": row.get("rpm_limit"),
+        # 不支持连接参数的源一律对外显示空值，避免历史脏配置误导用户
+        "api_url": row.get("api_url") if meta.supports_api_url else None,
+        "rpm_limit": row.get("rpm_limit") if meta.supports_rpm else None,
         "enabled": bool(row.get("enabled", 1)),
         "last_test_at": row.get("last_test_at"),
         "last_test_ok": row.get("last_test_ok"),
@@ -102,23 +105,29 @@ def get_datasource(name: str, request: Request):
 def save_datasource(name: str, body: DatasourceBody, request: Request):
     ctx = get_ctx(request)
     meta = _require_source(name)
-    _validate_api_url(body.api_url)
+    # 只落库该数据源真正支持的连接参数：akshare 等库型源没有 token / 端点 / 源级限频，
+    # 忽略前端统一表单带来的空值，避免历史脏配置与误导性审计记录。
+    token = body.token if meta.requires_token else None
+    api_url = body.api_url if meta.supports_api_url else None
+    rpm_limit = body.rpm_limit if meta.supports_rpm else None
+    if api_url is not None:
+        _validate_api_url(api_url)
     ctx.repo.save_datasource(
         name,
-        token=body.token,
-        api_url=body.api_url,
-        rpm_limit=body.rpm_limit,
+        token=token,
+        api_url=api_url,
+        rpm_limit=rpm_limit,
         enabled=body.enabled,
     )
-    token_state = "set" if body.token and body.token.strip() else "unchanged"
-    if body.api_url is None:
+    token_state = "set" if token and token.strip() else "unchanged"
+    if api_url is None:
         api_state = "unchanged"
     else:
-        api_state = "set" if body.api_url.strip() else "cleared"
+        api_state = "set" if api_url.strip() else "cleared"
     ctx.audit.write(
         "datasource.save",
         name,
-        f"rpm={body.rpm_limit} enabled={body.enabled} token={token_state} api_url={api_state}",
+        f"rpm={rpm_limit} enabled={body.enabled} token={token_state} api_url={api_state}",
     )
     ctx.config.reload()  # 数据源配置存 app_config，写后刷新 ConfigService 缓存
     return ok(_serialize(meta, ctx.repo.get_datasource(name)))
