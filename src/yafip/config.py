@@ -21,7 +21,7 @@ DEFAULTS: dict[str, str] = {
     "fetch.retry_max": "3",
     "data.start_date": "2003-12-01",
     "whitelist.metric": "total_mv",
-    "whitelist.threshold_wan": "500000.0",
+    "whitelist.threshold_wan": "2000000.0",
     "staging.retention_days": "30",
     "task.retention_days": "90",
     "sse.heartbeat_sec": "15",
