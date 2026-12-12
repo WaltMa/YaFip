@@ -19,7 +19,7 @@ DEFAULTS: dict[str, str] = {
     "fetch.meta_rpm": "1",
     "fetch.timeout_sec": "15",
     "fetch.retry_max": "3",
-    "data.start_date": "2010-01-01",
+    "data.start_date": "2003-12-01",
     "whitelist.metric": "total_mv",
     "whitelist.threshold_wan": "500000.0",
     "staging.retention_days": "30",
