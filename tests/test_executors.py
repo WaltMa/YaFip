@@ -76,6 +76,31 @@ def test_symbol_list_validation():
     assert spec.name == "tushare.meta.sync_symbols"
 
 
+def test_date_requires_zero_padded_iso():
+    reg = build_default_registry()
+    for bad in ("2024-1-2", "20240102"):
+        with pytest.raises(ExecutorError, match="补零"):
+            reg.validate_submission(
+                "bars.range", "tushare.bars.range", MARKET_CN_A,
+                {"start": bad, "end": "2025-01-31"},
+            )
+    spec = reg.validate_submission(
+        "bars.range", "tushare.bars.range", MARKET_CN_A,
+        {"start": "2024-01-02", "end": "2025-01-31"},
+    )
+    assert spec.name == "tushare.bars.range"
+
+
+def test_symbol_list_requires_list_type():
+    reg = build_default_registry()
+    for bad in (123, "600519.SH", {"a": 1}):
+        with pytest.raises(ExecutorError, match="必须是标的列表"):
+            reg.validate_submission(
+                "meta.sync_symbols", "tushare.meta.sync_symbols", MARKET_CN_A,
+                {"symbols": bad},
+            )
+
+
 def test_number_range_validation():
     reg = build_default_registry()
     with pytest.raises(ExecutorError, match="不能小于"):

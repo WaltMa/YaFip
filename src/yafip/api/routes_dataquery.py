@@ -48,8 +48,10 @@ def daily(
     if not symbol:
         raise ApiError("缺少 symbol 参数", "4001", 400)
     try:
-        end = end or date.today().isoformat()
-        start = start or (date.fromisoformat(end) - timedelta(days=365)).isoformat()
+        end = date.fromisoformat(end or date.today().isoformat()).isoformat()
+        start = date.fromisoformat(
+            start or (date.fromisoformat(end) - timedelta(days=365)).isoformat()
+        ).isoformat()
     except ValueError:
         raise ApiError("日期格式必须为 YYYY-MM-DD", "4001", 400) from None
     if price_type not in {"raw", "qfq", "hfq"}:

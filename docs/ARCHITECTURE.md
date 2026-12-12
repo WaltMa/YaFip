@@ -40,6 +40,7 @@ web/ (UMD 前端) ──fetch──> api/ (FastAPI 路由)
 
 关系要点：
 - 白名单成员可 JOIN instrument 取名称/类型；日 K 覆盖事实以 `bar_daily` 为准（**无 fetch_progress**）；
+- CN_A 手工新增白名单按 tushare daily 实际覆盖正向放行（沪 6 / 深 00,30 / BJ），其余 ETF/基金/REITs/指数入口拒绝；不删既有成员，`infer_asset_type` 只做元数据标注（I-23）；
 - 复权价查询时用 CTE（`repository.daily_query`），LEFT JOIN + anchor 兜底（无因子不丢行）；
 - 元数据全量、日 K 仅白名单（incremental 强制；range 显式 symbols 豁免）。
 
@@ -59,15 +60,18 @@ POST /api/tasks {task_type, executor, market, params}
       → 通过 → mark VALIDATED        # I-01：kill 后可复用（fetcher/meta 均实现）
       → 全部单元完成 → commit_units（单事务 upsert；COMMIT 成功后才标 applied，跨 batch，单写队列 _COMMIT_LOCK）
   → 仅 bars.incremental 且整次无失败且未带显式 symbols → sync_state.last_trade_date 推进到窗口最后开市日
+  → 任务 SUCCESS（守卫 UPDATE 生效）→ success_hooks：staging.cleanup_succeeded 自动清理
+    （读 sync_state 水位，保留规则与手动 /api/system/cleanup 相同；回调异常仅 WARN，不影响任务状态）
   → 失败/被杀：文件保留（created/validated），重跑按 I-01~I-04 复用，DB 零污染
 ```
 
-复用三分支（fetcher）：两 kind 全 applied → 跳过；两 kind 在（含 validated）→ 不重抓 + validated 入提交批次；覆盖不全 → 重抓。复用按 `task_type/executor/symbols` 全等隔离。meta（sync_all/sync_symbols）kill 重跑复用同 task_type/executor 的 validated 单元（CN_A 需 instrument+metric 齐备），applied 不复用（全量刷新避免陈旧）。
+复用三分支（fetcher）：两 kind 全 applied → 跳过；两 kind 在（含 validated）→ 不重抓 + validated 入提交批次；覆盖不全 → 重抓。复用按 `task_type/executor/symbols 集合` 隔离：批次级 `target_symbols_hash` 指纹比对（等价集合全等；旧清单回退单元级 symbols_hash/旧 symbols 列表）。meta（sync_all/sync_symbols）kill 重跑复用同 task_type/executor 的 validated 单元（CN_A 需 instrument+metric 齐备），applied 不复用（全量刷新避免陈旧）。
 
 增量水位语义：
 - **未收盘截止到市场本地昨日**：增量窗口上限按 `policy.market_closed` 判定——先把 UTC 按市场本地时区换算（CN_A/HK UTC+8，US 美东近似 DST），得到「市场本地日期+时间」，再比较是否过收盘时刻（CN_A 15:00 / HK 16:00 / US 16:00 美东）；未收盘则不纳入市场本地“今天”，由 `latest_open_date` 收敛到最近一个已收盘的开市日。US 交易日相对服务器日期有偏移，绝不使用服务器 `today-1` 推导（会把正在交易的美股日期当作已收盘、抓盘中快照）；
 - **带 symbols 不推水位**：增量带显式 symbols 是部分抓取，不推进整市场 WHITELIST 水位（其余白名单成员该段历史仍需覆盖）；
 - **0 命中判失败**：源有数据但 0 命中目标集合 → 当日失败、不推水位（白名单含源不覆盖标的时持续失败直到移除，可见可处置，不再静默永久跳过）；
+- **水位已最新 → 空窗口 no-op**：incremental 的 start=水位+1 > end 时返回成功、0 个交易日、水位不动（收盘后重跑/盘前跑属正常场景，不报参数错误）；range/full/repair 的 start>end 仍报错；
 - **akshare 单标的失败写任务结果**：单标的接口失败只跳过该标的（不阻断整日），失败清单经 `df.attrs["failed_symbols"]` 传出并汇总进任务结果 `result["failed_symbols"]`（任务详情可见、可查），水位仍推进（避免退市标卡死整市场）；缺失数据需用日K区间/修复或质量页一键补缺。
 - **交易日历缺窗补拉与水位密度守卫（I-22）**：`_plan` 先检测请求窗口内的日历空洞——dense 源（tushare `trade_cal` 返回全自然日）按“自然日无行”判缺，sparse 源（akshare 指数日K只返回开市日）按相邻开市日间隔 >31 自然日判洞；窗口外的日历不参与判定。`_ensure_calendar` 只补缺失窗口，tushare 按 `calendar_chunk_years=10` 分段、每段成功后立即落库，重跑只拉剩余段。增量推进水位前 `_watermark_density_ok` 做密度 sanity：实际清单跨度超过 1 年且交易日数 <150/年时不推进水位，并在 `result.message` 与任务日志记录“日历疑似空洞”；数据照常入库，检查/补齐日历后重跑即可。
 
@@ -113,4 +117,4 @@ ExecutorSpec(name, task_type, source, markets, handler, params_schema, implement
 
 ## 9. 配置键（config.py DEFAULTS）
 
-`server.port=8203 · server.stop_wait_sec=0 · task.max_concurrency=10 · task.cpu_ratio=0.10 · task.cpu_budget_ratio=0.50 · fetch.rpm=120 · fetch.meta_rpm=1 · fetch.timeout_sec=15 · fetch.retry_max=3 · data.start_date=2010-01-01 · whitelist.metric=total_mv · whitelist.threshold_wan=500000.0 · staging.retention_days=30 · task.retention_days=90 · sse.heartbeat_sec=15`；`server.stop_wait_sec=0` 时 `/api/system/stop` 不设等待上限，关闭阶段 `server.py` 用 `or 5.0` 兜底等待 5 秒；非零值按配置秒数作为普通停止的等待上限（超时强制退出）；`datasource.*` 仅「数据源配置」页读写。A 股元数据只收录当前上市（L）股票（单次 `stock_basic` 调用），见 `data/tushare_source.py`。
+`server.port=8203 · server.stop_wait_sec=0 · task.max_concurrency=10 · task.cpu_ratio=0.10 · task.cpu_budget_ratio=0.50 · fetch.rpm=120 · fetch.meta_rpm=1 · fetch.timeout_sec=15 · fetch.retry_max=3 · data.start_date=2010-01-01 · whitelist.metric=total_mv（预留，当前无读取方，口径硬编码 total_mv） · whitelist.threshold_wan=500000.0 · staging.retention_days=30 · task.retention_days=90 · sse.heartbeat_sec=15`；`server.stop_wait_sec=0` 时 `/api/system/stop` 不设等待上限，关闭阶段 `server.py` 用 `or 5.0` 兜底等待 5 秒；非零值按配置秒数作为普通停止的等待上限（超时强制退出）；`datasource.*` 仅「数据源配置」页读写。A 股元数据只收录当前上市（L）股票（单次 `stock_basic` 调用），见 `data/tushare_source.py`。

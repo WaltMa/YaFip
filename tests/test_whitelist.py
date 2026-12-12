@@ -143,3 +143,29 @@ def test_member_crud_without_rule(tmp_path):
         service.update_member(MARKET, "000002.SZ", reason="x")
     with pytest.raises(WhitelistMemberNotFound):
         service.delete_member(MARKET, "000002.SZ")
+
+
+def test_add_member_rejects_etf_and_index(tmp_path):
+    db, config, repo, service = setup_service(tmp_path)
+    for symbol in (
+        "510300.SH", "159919.SZ", "000001.SH", "399001.SZ",
+        "501018.SH", "508606.SH", "526020.SH", "180107.SZ",
+    ):
+        with pytest.raises(WhitelistError, match="暂不支持"):
+            service.add_member(MARKET, symbol)
+    assert repo.member_count() == 0
+
+
+def test_add_member_stock_still_works(tmp_path):
+    db, config, repo, service = setup_service(tmp_path)
+    for symbol in ("600519.SH", "300750.SZ", "688981.SH", "920045.BJ"):
+        member = service.add_member(MARKET, symbol)
+        assert member["symbol"] == symbol
+    assert repo.member_count(MARKET) == 4
+
+
+def test_add_member_other_markets_unaffected(tmp_path):
+    db, config, repo, service = setup_service(tmp_path)
+    assert service.add_member("HK", "00700.HK")["symbol"] == "00700.HK"
+    assert service.add_member("US", "AAPL")["symbol"] == "AAPL"
+    assert repo.member_count() == 2

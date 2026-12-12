@@ -9,11 +9,27 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
 from yafip.data.market import MARKET_CN_A, MARKET_HK, MARKET_US, validate_symbol
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def ensure_iso_date(value: Any, key: str) -> str:
+    """日期参数必须是严格补零的 YYYY-MM-DD（fetcher 按 ISO 字典序比较）。"""
+    text = str(value)
+    if not _ISO_DATE_RE.match(text):
+        raise ExecutorError(f"参数 {key} 必须是 YYYY-MM-DD（补零），收到：{text}")
+    try:
+        datetime.strptime(text, "%Y-%m-%d")
+    except ValueError:
+        raise ExecutorError(f"参数 {key} 必须是合法日期 YYYY-MM-DD，收到：{text}") from None
+    return text
+
 
 TASK_TYPES: tuple[str, ...] = (
     "meta.sync_all",
@@ -183,15 +199,13 @@ class ExecutorRegistry:
                 if meta.get("max") is not None and value > meta["max"]:
                     raise ExecutorError(f"参数 {key} 不能大于 {meta['max']}")
             elif _type == "date":
-                text = str(value)
-                try:
-                    datetime.strptime(text, "%Y-%m-%d")
-                except ValueError:
-                    raise ExecutorError(f"参数 {key} 必须是合法日期 YYYY-MM-DD，收到：{text}") from None
+                ensure_iso_date(value, key)
             elif _type == "enum":
                 if value not in meta.get("options", []):
                     raise ExecutorError(f"参数 {key} 取值应为 {'/'.join(meta['options'])}，收到：{value}")
             elif _type == "symbol_list":
+                if not isinstance(value, (list, tuple)):
+                    raise ExecutorError(f"参数 {key} 必须是标的列表，收到：{value}")
                 for symbol in value:
                     try:
                         validate_symbol(market, str(symbol))

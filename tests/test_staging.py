@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 from conftest import make_db
 
@@ -380,3 +381,22 @@ def test_cleanup_deletes_staging_batch_row(tmp_path):
     after = db.scalar("SELECT COUNT(*) FROM staging_batch")
     assert after == before - 1
     assert db.scalar("SELECT COUNT(*) FROM staging_batch WHERE batch_id=?", (batch_id,)) == 0
+
+
+def test_save_manifest_is_atomic_on_write_failure(tmp_path, monkeypatch):
+    """写临时文件失败时旧 manifest 必须完整可读，不能留下半截 JSON。"""
+    db, repo, store = make_store(tmp_path)
+    original = {"batch_id": "b1", "units": {"u1": {"status": "created", "rows": 1}}}
+    store._save_manifest(DATASET_BARS, MARKET, "b1", original)
+    path = store._manifest_path(DATASET_BARS, MARKET, "b1")
+    before = path.read_text(encoding="utf-8")
+
+    def boom(self, *args, **kwargs):
+        raise OSError("simulated write failure")
+
+    monkeypatch.setattr(Path, "write_text", boom)
+    with pytest.raises(OSError, match="simulated write failure"):
+        store._save_manifest(DATASET_BARS, MARKET, "b1", {"batch_id": "b1", "units": {"u2": {}}})
+
+    assert path.read_text(encoding="utf-8") == before
+    assert store._load_manifest(DATASET_BARS, MARKET, "b1") == original

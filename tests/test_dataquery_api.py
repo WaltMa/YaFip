@@ -52,6 +52,16 @@ def test_daily_api_requires_symbol(tmp_path):
     assert missing.json()["code"] == 4001
 
 
+def test_daily_api_normalizes_compact_date(tmp_path):
+    client, _, _ = make_client(tmp_path)
+    payload = client.get(
+        "/api/data/daily",
+        params={"market": "CN_A", "symbol": "600519.SH", "end": "20240102"},
+    ).json()["data"]
+    assert payload["end"] == "2024-01-02"
+    assert payload["start"] == "2023-01-02"
+
+
 def test_progress_watermark_view(tmp_path):
     client, db, repo = make_client(tmp_path)
     repo.set_sync_state(MARKET_CN_A, "2026-11-13", status="ok")

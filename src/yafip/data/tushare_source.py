@@ -47,6 +47,8 @@ FATAL_HINTS = (
 RATE_LIMIT_RE = re.compile(r"频率超限\((\d+)次/(?:(\d+))?(秒|分钟|小时)\)")
 META_INTERFACES = {"trade_cal", "stock_basic"}
 RATE_LIMIT_WAIT_MAX = 180.0
+# tushare 库默认地址是明文 http（token 随请求体发送）；必须无条件显式覆盖为 https
+DEFAULT_API_URL = "https://api.tushare.pro/dataapi"
 
 
 class RateLimiter:
@@ -130,12 +132,17 @@ class TushareSource(DataSource):
                     client = ts.pro_api(token, timeout=timeout)
                 except TypeError:
                     client = ts.pro_api(token)
-                if api_url:
-                    # tushare 官方客户端未暴露 server 参数，兼容自定义网关时设置私有属性
-                    try:
-                        client._DataApi__http_url = api_url.rstrip("/")
-                    except Exception:  # noqa: BLE001 - 自定义网关失败时回退官方地址
-                        pass
+                # tushare 官方客户端未暴露 server 参数，且默认地址是明文 http；
+                # 无论是否配置自定义网关都必须显式设置，失败即 fail-closed。
+                target_url = (api_url or DEFAULT_API_URL).rstrip("/")
+                try:
+                    client._DataApi__http_url = target_url
+                except Exception as exc:  # noqa: BLE001 - 内部结构变更不得静默回退明文地址
+                    raise FatalDataSourceError(
+                        f"无法设置 tushare 请求地址（客户端内部结构可能已变更）：{exc}"
+                    ) from exc
+                if getattr(client, "_DataApi__http_url", None) != target_url:
+                    raise FatalDataSourceError("tushare 请求地址设置未生效，拒绝发送请求")
                 self._client = client
                 self._token = token
                 self._api_url = api_url

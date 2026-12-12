@@ -141,3 +141,14 @@ def test_quality_scan_route_still_works(tmp_path):
     assert record["task_type"] == "quality.scan"
     assert record["executor"] == "tushare.quality.scan"
     assert record["market"] == "CN_A"
+
+
+def test_quality_scan_route_rejects_unpadded_date(tmp_path):
+    client, center, _ = make_client(tmp_path)
+    resp = client.post(
+        "/api/data/quality-scan",
+        json={"market": "CN_A", "start": "2024-1-2"},
+    )
+    assert resp.status_code == 400
+    items, total = center.list()
+    assert items == [] and total == 0

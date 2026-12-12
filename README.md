@@ -1,6 +1,6 @@
 # YaFip
 
-**Yet Another Financial Independence Platform** —— 本地运行的量化系统：多市场（A股/港股/美股）日 K + 复权因子 + 白名单 + 人工触发的任务系统。面向优质标的的日 K 波段决策，**不做实盘、不做日内高频**；策略训练与简单回测为后续规划（未实现）。
+**Yet Another Financial Independence Platform** —— 本地运行的量化平台（系统）：多市场（A股/港股/美股）日 K + 复权因子 + 白名单 + 人工触发的任务系统。面向优质标的的日 K 波段决策，**不做实盘、不做日内高频**；策略训练与简单回测为后续规划（未实现）。
 
 > 当前代码为多市场量化数据底座（初版）。AI 协作规则见 `AGENTS.md`（Claude 等自动读取 `CLAUDE.md`）；架构/红线/数据源见 `docs/ARCHITECTURE.md`、`docs/INVARIANTS.md`、`docs/DATA_SOURCES.md`。
 
@@ -28,7 +28,7 @@ uv run python -m yafip.server
 浏览器打开 `http://127.0.0.1:8203`（端口可在「系统设置」或 `YAFIP_PORT` 环境变量修改）。
 
 **首次使用（A 股）：**
-1. 「数据源配置」录入 tushare token → 测试连接（token 只存本地 SQLite；`api_url` 仅允许 https 或本机 http，防止 token 明文外发）
+1. 「数据源配置」录入 tushare token → 测试连接（token 只存本地 SQLite；`api_url` 仅允许 https 或本机 http，防止 token 明文外发；留空时客户端无条件使用默认 `https://api.tushare.pro/dataapi`，官方地址缺 `/dataapi` 会返回空数据）
 2. 「任务提交」→ 元数据全量同步（CN_A）→ 核对市值单位（万元）
 3. 「白名单管理」→ 更新白名单（市值门槛，只进不出）或手工新增标的
 4. 「任务提交」→ 日K增量同步（首次从 2010 年回填）→ 之后每日增量
@@ -45,7 +45,7 @@ uv run python -m yafip.server
 
 - **策略训练与简单回测**：数据底座预留了扩展位（`instrument_metric` 记录当前指标快照及 `as_of_date`，尚非历史版本；`task_type` 可扩展 `strategy.*` 执行器）；属后续规划。
 - **港美股执行器扩展**：当前已支持个股/指数日K（00700.HK / AAPL 样例跑通）；ETF、更多指数、VIX、港美股市值、完整未来交易日历待接入（机制就位，见 `docs/DATA_SOURCES.md`）。
-- **A 股 ETF/指数数据源**：如 513100（ETF）、000688（指数）的元数据与日K接口待接入（`infer_asset_type` 已能正确分类）。
+- **A 股 ETF/指数数据源**：如 513100（ETF）、000688（指数）的元数据与日K接口待接入；手工新增该类标的现已被白名单入口拒绝（`infer_asset_type` 只用于元数据标注，不覆盖全部基金/REITs 代码段，门禁不依赖它）。
 
 ## 数据源
 
@@ -54,11 +54,11 @@ uv run python -m yafip.server
 | tushare | A 股 | 需 token；日K/复权/市值/日历 |
 | akshare | 港股/美股 | 免 token；日K/指数/标的（日历由指数日K推导，未来日未知） |
 
-已知边界：A股 ETF/指数（如 513100、000688）与美股 VIX 的数据源接口待接入（schema 与资产类型分类已就位）；港美股无市值接口，白名单靠手工维护。详见 `docs/DATA_SOURCES.md`。
+已知边界：A股 ETF/指数（如 513100、000688）与美股 VIX 的数据源接口待接入（schema 与资产类型分类已就位，但 A 股手工新增 ETF/基金/REITs/指数已被入口拦截）；港美股无市值接口，白名单靠手工维护。详见 `docs/DATA_SOURCES.md`。
 
 ## 关键约定
 
-- 主键 `(market, symbol)`：CN_A（600519.SH / 513100.SH / 000688.SH）、HK（00700.HK）、US（AAPL / QQQ）
+- 主键 `(market, symbol)`：CN_A（600519.SH / 688981.SH / 920045.BJ）、HK（00700.HK）、US（AAPL / QQQ）；CN_A 手工新增仅接受 tushare daily 实际覆盖的沪 6 / 深 00,30 / 北交所，其余（ETF/基金/REITs/指数）入口拒绝，见 `docs/INVARIANTS.md` I-23
 - 日期 `YYYY-MM-DD`；单位显式落库（CNY/手/千元、HKD/股/港元、USD/股/美元）
 - 增量水位 `sync_state`，与白名单内容解耦；指定同步（range）不推进水位；增量带显式 symbols 是部分抓取、也不推进整市场水位
 - 旧库（user_version<10）启动即报错并提示归档，不迁移
@@ -71,7 +71,7 @@ uv run python -m yafip.server
 
 - **停止语义**：`stop` 为平滑停止（停止接收新任务、等待运行中任务结束后退出）；`stop --force` 取消运行中任务尽快退出（超时兜底）。
 - **限频**：tushare 服务端限频惩罚（短时间高频触发会压到 1 次/分钟甚至 1 次/小时）——首次全量前静置约 1 小时；协商出的真实限额不被配置覆盖。akshare 港美股走 Sina（东财接口会触发 IP 限流）。
-- **staging 清理**：`/api/system/cleanup` 按 `staging.retention_days=30` 清理；规则——incremental 已提交且水位未覆盖其交易日的文件保留，range 已提交即清，校验未提交（validated）保留供续传。
+- **staging 清理**：任务成功后自动清理一次（读水位，回调失败仅记日志不影响任务状态）；也可手动 `/api/system/cleanup`。按 `staging.retention_days=30` 清理；规则——incremental 已提交且水位未覆盖其交易日的文件保留，range 已提交即清，校验未提交（validated）保留供续传。
 - **交易日历补缺**：规划时只补齐窗口内的日历空洞；tushare 按 10 年分段、每段成功后立即落库，重跑只拉剩余缺失段。增量推进水位前做密度 sanity——跨度超过 1 年而交易日不足 150/年时，数据照常入库但**不推进水位**，任务结果 `message` 为「日历疑似空洞，水位未推进，请检查交易日历后重跑」；按提示检查/补齐日历后重跑即可（见 `docs/INVARIANTS.md` I-22）。
 - **断点续传**：任务被杀/失败后重跑自动复用 staging 文件（按任务类型/执行器/标的集合隔离），不重复请求数据源。
 - **旧库**：user_version<10 的旧库启动即报错并提示归档到 `data/archive/`；归档后重启建全新库，token 需在页面重新录入。
@@ -81,6 +81,7 @@ uv run python -m yafip.server
 
 ```bash
 uv sync && uv run pytest && node tests/frontend_smoke.js
+# 同一组检查已接入 CI：PR 到 main 时自动跑，且只接受从 dev 分支发起
 uv run python -m yafip.cli start --background   # 启停工具
 uv run python -m yafip.cli stop
 ```

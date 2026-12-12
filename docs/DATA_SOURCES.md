@@ -11,6 +11,8 @@
 
 日历口径：tushare `trade_cal` 返回全自然日（dense），单次最多约 6000 行 → 按 10 年分段、每段成功后立即落库；akshare 指数日K只返回开市日（sparse），相邻开市日间隔 >31 自然日视为空洞。缺窗补齐与水位密度守卫见 `INVARIANTS.md` I-22。
 
+CN_A 日 K 覆盖事实：tushare `daily` 按 `trade_date` 返回全市场，实测只含沪 6xxxxx、深 00/30xxxx、全部北交所代码；ETF/LOF/REITs（50/52/15/16/18 段）与指数不在返回中。白名单手工新增据此正向放行（沪 6 / 深 00,30 / BJ，其余拒绝），见 `INVARIANTS.md` I-23；`infer_asset_type` 的代码段分类只用于 `instrument.asset_type` 标注，不作门禁依据（对 501/508/526/180 等基金/REITs 段有漏判）。tushare 客户端默认请求地址为 `https://api.tushare.pro/dataapi`，无条件覆盖库内明文 http 默认值；官方地址缺 `/dataapi` 会被拼成 `/daily` 而返回空数据。
+
 ## 2. akshare 接口实测（列名与单位）
 
 - 港股个股日K `stock_hk_hist_sina(symbol='00700', period='daily', adjust='')`：
@@ -37,7 +39,7 @@
 
 ## 5. 待接入清单（机制已就位）
 
-- A股 ETF（`fund_basic`）/ 指数（`index_daily`）——tushare 接口待接线；资产类型已按代码段分类（`infer_asset_type`）。
+- A股 ETF（`fund_basic`）/ 指数（`index_daily`）——tushare 接口待接线；`infer_asset_type` 仅做代码段标注且不覆盖全部基金/REITs 段，不能据此判断抓取覆盖，门禁走 `INVARIANTS.md` I-23。
 - 美股 VIX（`^VIX`）——Sina 无接口；可选 `index_global_hist_em`（限流风险）。
 - 港美股市值接口——评估 akshare 估值类接口数据质量后再定。
 - HK/US 未来交易日历——需 HKEX/NYSE 日历数据源（当前由指数日K推导历史日）。

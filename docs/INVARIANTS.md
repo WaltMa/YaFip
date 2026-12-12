@@ -4,12 +4,12 @@
 
 | # | 红线 | 检查方式 |
 |---|---|---|
-| I-01 | 入库必须过 staging 三段式（staging → validate → commit）；禁止直接 INSERT/UPDATE 行情表 | `grep "INSERT INTO bar_daily|instrument" src/yafip --include=*.py` 应只见 staging.py 的 commit 路径；Repository 的 upsert_* 仅被 staging 调用 |
+| I-01 | 入库必须过 staging 三段式（staging → validate → commit）；禁止直接 INSERT/UPDATE 行情表 | `grep -rn -e "INSERT INTO bar_daily" -e "INSERT INTO bar_adj_factor" -e "INSERT INTO instrument" src/yafip --include=*.py` 应只命中 repository.py 的 upsert_*（仅被 staging.commit 调用） |
 | I-02 | `(market, symbol)` 复合主键；`ts_code` 只是源侧字段 | schema.sql 各业务表主键；repository 查询均带 market |
 | I-03 | 白名单只进不出：无 `included`/`enabled`/整表替换；删除仅 Web 人工 + audit | schema.sql whitelist_member 无 included；whitelist.py 无 DELETE 全表/`included=0` 写入 |
 | I-04 | 水位与白名单内容解耦；`bars.range/full/repair` 永不推进 `sync_state` | fetcher：`set_sync_state` 仅在 `mode=="incremental"` 分支出现 |
 | I-05 | 一个 executor 只绑 1 个 task_type；提交校验不符直接 400 不进队列 | executors.py ExecutorRegistry.validate_submission；test_executors.py |
-| I-06 | `.gitignore` 的 `/data/`、`/logs/` 必须根级锚定（禁止无前导斜杠） | 重新引入版本管理后：`git check-ignore -v src/yafip/data/fetcher.py` 应返回空；root `data/` 仍被忽略 |
+| I-06 | `.gitignore` 的 `/data/`、`/logs/` 必须根级锚定（禁止无前导斜杠） | `git check-ignore -v src/yafip/data/fetcher.py` 应返回空；root `data/` 仍被忽略 |
 | I-07 | 旧库（`user_version<10`）直接报错并提示归档，不迁移 | db.init_schema 版本守卫；test_migrations.py 的 SchemaVersionError 用例 |
 | I-08 | token 只存本地 SQLite（app_config `datasource.*`），页面维护；不出现在 /api/config，不走环境变量 | config.py DATASOURCE_KEY_PREFIX 过滤；test_datasource_api 断言 |
 | I-09 | 无实盘 / 无日内 / 无策略回测（后续规划）；任务全人工触发（无调度器） | `grep -ri "apscheduler" src` 为空；task.source 仅 manual/system |
@@ -21,9 +21,10 @@
 | I-15 | 数据写入必须显式落 `currency/vol_unit/amount_unit`（`market_units`），无全局隐式单位约定 | fetcher commit 传 market_units；bar_daily 列非空 |
 | I-16 | 前端零构建（UMD），不引入 npm/打包链 | web/vendor UMD；无 package.json 构建步骤 |
 | I-17 | FACTOR 模式复权因子必须 >0（0/负值会让查询除零出 NULL 价格）；查询层因子取值（anchor 与缺失日前向填充）一律过滤 `adj_factor > 0` | staging.validate_unit FACTOR 分支；repository.daily_query 因子子查询 |
-| I-18 | staging 提交：manifest 标 applied 必须在 DB COMMIT 成功之后（防止断电留“已 applied 但无数据”假象导致水位跳过） | staging._commit_locked 中 mark applied 位于 tx 块外；test_staging 提交用例 |
+| I-18 | staging 提交：manifest 标 applied 必须在 DB COMMIT 成功之后（防止断电留“已 applied 但无数据”假象导致水位跳过）；manifest 重写必须临时文件 + `os.replace` 原子替换（并发读/写中途被杀不得留半截 JSON） | staging._commit_locked 中 mark applied 位于 tx 块外；staging._save_manifest 走 tmp+os.replace；test_staging 提交与写失败原子性用例 |
 | I-19 | 配置/白名单门槛拒绝 nan/inf 毒值（否则持久化后 JSON 序列化 500） | config._require_int/_require_float 的 isfinite 检查；whitelist.update_config |
-| I-20 | 服务仅接受本机回环 Host（127.0.0.1/localhost/::1），防 DNS rebinding；api_url 仅 https 或本机 http（防 token 明文外发） | server._hostname_allowed；routes_datasource._validate_api_url；test_origin_guard |
-| I-21 | 增量 0 命中判失败（不推水位）；增量带显式 symbols 不推进整市场水位；未收盘不纳入“市场本地今天”（按市场本地日期+时间判定，US 不依赖服务器日期） | fetcher._process_unit / run / _plan；test_bugfix_regression |
+| I-20 | 服务仅接受本机回环 Host（127.0.0.1/localhost/::1），防 DNS rebinding；api_url 仅 https 或本机 http（防 token 明文外发）；tushare 客户端无条件显式设置请求地址，默认 `https://api.tushare.pro/dataapi`（缺 `/dataapi` 会请求 `/daily` 得到空数据），设置失败即 Fatal、不回退明文 http | server._hostname_allowed；routes_datasource._validate_api_url；tushare_source.DEFAULT_API_URL / _pro；test_origin_guard / test_tushare_source_contract |
+| I-21 | 增量 0 命中判失败（不推水位）；增量带显式 symbols 不推进整市场水位；未收盘不纳入“市场本地今天”（按市场本地日期+时间判定，US 不依赖服务器日期）；水位已最新（start>end）时增量空窗口 no-op 成功，不报参数错误、不动水位 | fetcher._process_unit / run / _plan；test_bugfix_regression；test_fetcher 空窗口用例 |
 | I-22 | 交易日历只按缺失窗口补拉；tushare 10 年分段且每段成功后立即落库；水位推进前做密度 sanity——跨年清单交易日 <150/年时不推进水位，并在任务结果 message / 任务日志记录“日历疑似空洞” | fetcher._calendar_missing_windows / _ensure_calendar / _fetch_calendar / _watermark_density_ok；tushare_source.calendar_chunk_years=10 与 calendar_dense=True；test_fetcher 的日历补缺、分段续传、密度守卫用例 |
+| I-23 | CN_A 白名单手工新增按 tushare daily 实际覆盖正向放行（沪 6 / 深 00,30 / 全部 BJ），其余 ETF/基金/REITs/指数一律入口拒绝（fail-closed，不依赖 `infer_asset_type` 前缀黑名单）；不删除既有成员，HK/US 不受影响 | whitelist._cn_a_daily_covered / add_member；test_whitelist 的拒绝与放行用例；spec `fix-whitelist-coverage-gate` |
 

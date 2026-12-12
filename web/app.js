@@ -105,13 +105,15 @@
   // ---------------------------------------------------------------------
   Y.useApi = function (loader, deps, interval) {
     const [state, setState] = React.useState({ data: null, loading: true, error: null });
+    const seq = React.useRef(0);
     const load = React.useCallback(
       async function () {
+        const ticket = ++seq.current;
         try {
           const data = typeof loader === "function" ? await loader() : await Y.api(loader);
-          setState({ data: data, loading: false, error: null });
+          if (ticket === seq.current) setState({ data: data, loading: false, error: null });
         } catch (error) {
-          setState({ data: null, loading: false, error: error.message });
+          if (ticket === seq.current) setState({ data: null, loading: false, error: error.message });
         }
       },
       deps || []

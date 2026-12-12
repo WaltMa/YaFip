@@ -147,11 +147,14 @@ def test_pro_falls_back_when_timeout_keyword_unsupported(tmp_path, monkeypatch):
     db, config, repo, source = make_source(tmp_path)
     seen = []
 
+    class Client:
+        pass
+
     def pro_api(token, timeout=None):
         seen.append(timeout)
         if timeout is not None:
             raise TypeError("unexpected keyword argument 'timeout'")
-        return object()
+        return Client()
 
     monkeypatch.setitem(sys.modules, "tushare", SimpleNamespace(pro_api=pro_api))
     assert source._pro() is not None
@@ -159,7 +162,8 @@ def test_pro_falls_back_when_timeout_keyword_unsupported(tmp_path, monkeypatch):
     db.close_all()
 
 
-def test_pro_ignores_private_url_failure(tmp_path, monkeypatch):
+def test_pro_fails_closed_when_url_cannot_be_set(tmp_path, monkeypatch):
+    """私有属性设置失败必须 Fatal，绝不静默回退明文默认地址。"""
     db, config, repo, source = make_source(tmp_path)
 
     class Slotted:
@@ -167,7 +171,21 @@ def test_pro_ignores_private_url_failure(tmp_path, monkeypatch):
 
     monkeypatch.setitem(sys.modules, "tushare", SimpleNamespace(pro_api=lambda *a, **k: Slotted()))
     repo.save_datasource("tushare", token="t1", api_url="https://gateway.example")
-    assert isinstance(source._pro(), Slotted)
+    with pytest.raises(FatalDataSourceError):
+        source._pro()
+    db.close_all()
+
+
+def test_pro_default_url_is_https(tmp_path, monkeypatch):
+    """未配置 api_url 时不得落到库的明文 http 默认地址。"""
+    db, config, repo, source = make_source(tmp_path)
+
+    class Client:
+        _DataApi__http_url = "http://api.waditu.com/dataapi"  # 模拟库的明文默认
+
+    monkeypatch.setitem(sys.modules, "tushare", SimpleNamespace(pro_api=lambda *a, **k: Client()))
+    client = source._pro()
+    assert client._DataApi__http_url == "https://api.tushare.pro/dataapi"
     db.close_all()
 
 

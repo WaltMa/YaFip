@@ -92,6 +92,20 @@ def test_incremental_watermark_semantics(tmp_path):
     assert repo.sync_state_watermark(MARKET) == "2025-01-06"
 
 
+def test_incremental_empty_window_is_noop(tmp_path, monkeypatch):
+    """水位最后交易日 = 市场本地今天时，start=水位+1 > end，增量应空窗口成功。"""
+    db, config, repo, whitelist, fetcher = build(tmp_path)
+    repo.set_sync_state(MARKET, "2025-01-06", status="ok")
+    monkeypatch.setattr("yafip.data.fetcher.market_local_date", lambda market: "2025-01-06")
+    monkeypatch.setattr("yafip.data.fetcher.market_closed", lambda market: True)
+
+    result = fetcher.run(FakeContext("task-empty-window"), {"market": MARKET, "mode": "incremental"})
+    assert result["dates_total"] == 0
+    assert result["dates_done"] == 0
+    assert result["watermark_advanced"] is False
+    assert repo.sync_state_watermark(MARKET) == "2025-01-06"
+
+
 def test_incremental_partial_failure_keeps_watermark(tmp_path, monkeypatch):
     db, config, repo, whitelist, fetcher = build(tmp_path)
     source = fetcher.source

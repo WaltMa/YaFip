@@ -9,7 +9,7 @@ from typing import Any
 
 from yafip.config import ConfigService
 from yafip.core.task_center import TaskCenter, TaskSpec
-from yafip.data.executors import ExecutorRegistry
+from yafip.data.executors import ExecutorRegistry, ensure_iso_date
 from yafip.data.market import MARKET_CN_A
 
 HANDLER_QUALITY = "data.quality"
@@ -60,6 +60,9 @@ class DataService:
         payload = dict(params or {})
         market = str(payload.get("market") or MARKET_CN_A)
         payload["market"] = market
+        for key in ("start", "end"):
+            if payload.get(key) is not None:
+                payload[key] = ensure_iso_date(payload[key], key)
         spec = TaskSpec(
             task_type="quality.scan",
             executor="tushare.quality.scan",

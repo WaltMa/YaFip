@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import threading
 from datetime import date, timedelta
@@ -159,7 +160,9 @@ class StagingStore:
         path = self._manifest_path(dataset, market, batch_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         # 状态更新会频繁整体重写：紧凑 JSON 避免 indent 放大体积（旧版 24MB → 约 0.3MB）
-        path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)  # 同目录原子替换，读者永远看到完整旧版或完整新版
 
     def _sync_batch_table(self, batch_id: str, manifest: dict) -> None:
         total = sum(u["rows"] for u in manifest["units"].values())

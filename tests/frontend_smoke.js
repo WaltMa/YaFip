@@ -179,7 +179,7 @@ const FIXTURES = [
                            threshold_wan: 500000, threshold_yi: 50, metric: "total_mv",
                            metric_label: "最新交易日总市值（万元）" }],
   ["/data/quality-issues", { items: [], total: 0 }],
-  ["/data/coverage", { items: [] }],
+  ["/data/coverage", [{ bucket: "2026", rows: 120, symbols: 3, first_date: "2026-01-02", last_date: "2026-12-04" }]],
   ["/tasks/", {
     id: "abc1234567890abcdef", task_type: "bars.incremental", executor: "tushare.bars.incremental",
     market: "CN_A", source: "manual", status: "SUCCESS", progress: 100, stage: "完成",
@@ -306,6 +306,21 @@ const wlItem = rendered.find((r) => r.name === "antd.Descriptions.Item" && r.pro
 const wlChildren = wlItem ? (Array.isArray(wlItem.children) ? wlItem.children.join("") : String(wlItem.children || "")) : "";
 if (!wlItem || wlChildren.indexOf("88") < 0) {
   fail("settings 白名单项应展示明细数量（fixture members=88），实际：" + wlChildren);
+}
+
+// quality：年度覆盖表「股票数」列必须读后端 symbols（不是 stocks）
+const coverageTable = rendered.find(
+  (r) => r.name === "antd.Table" && Array.isArray(r.props.dataSource) &&
+    r.props.dataSource.length && r.props.dataSource[0].bucket === "2026"
+);
+if (coverageTable) {
+  const coverageIndexes = (coverageTable.props.columns || []).map((c) => c.dataIndex);
+  if (coverageIndexes.indexOf("symbols") < 0 || coverageIndexes.indexOf("stocks") >= 0) {
+    fail("quality 覆盖表列应含 symbols 且不含 stocks：" + coverageIndexes.join(","));
+  }
+  if (coverageTable.props.dataSource[0].symbols !== 3) fail("quality 覆盖表 fixture 应含 symbols=3");
+} else {
+  fail("quality 未渲染年度覆盖表（coverage fixture 应为裸数组）");
 }
 
 // ---------------------------------------------------------------------

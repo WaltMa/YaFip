@@ -28,12 +28,12 @@ src/yafip/
   config.py            # 配置（app_config 持久化；DEFAULTS/VALIDATORS/REMOVED_KEYS）
   runtime.py context.py
   api/                 # 路由层：routes_{dataquery,datasource,executors,fetch,overview,system,task,whitelist} + deps/responses
-  core/                # db.py(线程本地连接+tx) schema.sql(13表权威DDL) task_center.py(状态机+限流) audit.py sse.py lifecycle.py cancel_token.py
+  core/                # db.py(线程本地连接+tx) schema.sql(13表权威DDL) task_center.py(状态机+限流+成功回调) audit.py sse.py lifecycle.py cancel_token.py
   data/
     market.py          # 市场常量/符号规范化/infer_asset_type
     base.py            # DataSource 抽象 + 源侧列契约（ts_code…）
     repository.py      # 读写（含查询时复权 CTE）；行情写只经 staging
-    staging.py         # created→validated→applied 状态机 + 校验器 + 单事务提交 + 复用/保留
+    staging.py         # created→validated→applied 状态机 + 校验器 + 单事务提交 + 复用/保留 + 原子manifest/成功后清理
     executors.py       # ExecutorSpec/Registry（扩展点）+ build_default_registry
     registry.py        # 数据源元数据注册表（数据源配置页与 API 校验的唯一来源）
     service.py         # DataService.submit（注册中心校验；注入 market/executor 到 params）
@@ -61,6 +61,7 @@ data/                  # 运行时 DB/日志/staging（gitignore 根级锚定 /d
 - 增量水位 `sync_state(market, dataset, scope='WHITELIST')`：整次成功才推进；`bars.range/full/repair` 永不推进；水位与白名单内容解耦。
 - 复用/保留语义见 `docs/INVARIANTS.md` I-01~I-04（VALIDATED 状态必须被使用、复用按 task_type/executor/symbols 隔离、incremental 保留到水位覆盖）。
 - 交易日历按缺失窗口补齐、水位推进前做密度守卫，见 I-22：`tushare` 10 年分段逐段落库，`fetcher._ensure_calendar` 只拉空洞；跨年清单密度 <150 交易日/年时不推进水位并写任务 message。
+- CN_A 手工新增白名单按 daily 实际覆盖正向放行（沪 6 / 深 00,30 / 全部 BJ），其余 ETF/基金/REITs/指数入口拒绝，见 I-23；`infer_asset_type` 只做 `instrument.asset_type` 标注，不作门禁依据。
 - 错误：业务异常带 `code` + `http_status`，挂到 `api/responses.install_error_handlers`（错误码见 ARCHITECTURE §错误码）。
 - 配置：新键进 `config.DEFAULTS` + `VALIDATORS`；`datasource.*` 只经「数据源配置」页读写（/api/config 过滤、拒绝 set_many）。
 - 迁移：`migrations.py` 最小脚手架（按 user_version 推进）；schema 变更=新迁移；旧库（`user_version < 10`）由 `init_schema` 版本守卫**直接报错并提示归档**，不迁移。
@@ -83,8 +84,8 @@ data/                  # 运行时 DB/日志/staging（gitignore 根级锚定 /d
 - 中文沟通；结论先行（完成情况 / 剩余问题 / 下一步）。
 - **技术问题直接修**（含文档矛盾）；仅个人偏好/口味类选择先向用户确认。
 - 大块交付后用户可能「自己先看看」——此时停止推进，简短收尾。
-- 功能开发必须走 SDD：`.comate/specs/{name}/doc.md → tasks.md → 逐任务执行 → summary.md`；每任务后跑 pytest，不许堆积未验证改动。该规则为开发协作约定，`.comate/specs/` 目前不纳入 git 版本管理。
-- 交付前自查：pytest 全绿 + frontend_smoke 通过；**本仓不引入 git**（版本管理由用户另行维护，勿初始化/操作版本控制）。该条保留为协作约定：仓库中已有的 `.git/` 与 `.github/workflows/` 视为外部既有设施，不代表本流程可主动操作版本控制。
+- 功能（独立完整功能，小功能可豁免）开发必须走 SDD：`.comate/specs/{name}/doc.md → tasks.md → 逐任务执行 → summary.md`；每任务后跑 pytest，不许堆积未验证改动。该规则为开发协作约定，`.comate/specs/` 目前不纳入 git 版本管理。
+- 交付前自查：pytest 全绿 + frontend_smoke 通过；CI 也在 PR 到 main 时执行同一组检查（且只接受从 dev 分支发起）。**版本管理由用户维护**：仓库中已有的 `.git/` 与 `.github/workflows/` 是用户设施；agent 不主动执行 git 写操作（commit/push/分支/reset 等），只读查询（status/diff/log）允许。
 
 ## 7. 文档索引
 

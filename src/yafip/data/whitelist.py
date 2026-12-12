@@ -16,7 +16,7 @@ from yafip.config import ConfigService
 from yafip.core.audit import AuditService
 from yafip.core.db import Database, now_iso
 from yafip.data.base import DataSource
-from yafip.data.market import MarketError, require_market, validate_symbol
+from yafip.data.market import MARKET_CN_A, MarketError, require_market, validate_symbol
 from yafip.data.repository import Repository
 
 LATEST_METRIC = "total_mv"
@@ -33,6 +33,19 @@ class WhitelistMemberExists(WhitelistError):
 
 class WhitelistMemberNotFound(WhitelistError):
     http_status = 404
+
+
+def _cn_a_daily_covered(code: str) -> bool:
+    """tushare daily（按 trade_date 全市场）实际覆盖：沪 6xxxxx、深 00/30xxxx、北交所。
+    其余（基金/REITs/指数/债券）一律拒绝；不用前缀黑名单——新基金段（501/508/526/180）已实测漏过。"""
+    num, _, exch = code.partition(".")
+    if exch == "BJ":
+        return True
+    if exch == "SH":
+        return num.startswith("6")
+    if exch == "SZ":
+        return num.startswith(("00", "30"))
+    return False
 
 
 class WhitelistService:
@@ -153,6 +166,8 @@ class WhitelistService:
         actor: str = "ui",
     ) -> dict:
         code = self._normalize(market, symbol)
+        if market == MARKET_CN_A and not _cn_a_daily_covered(code):
+            raise WhitelistError("当前 A 股抓取仅覆盖股票（tushare daily），ETF/基金/REITs/指数暂不支持")
         if self.repo.get_member(market, code) is not None:
             raise WhitelistMemberExists(f"标的已存在：{market}:{code}")
 

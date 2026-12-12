@@ -115,7 +115,7 @@
     const coverageColumns = [
       { title: "年份", dataIndex: "bucket", width: 100 },
       { title: "行数", dataIndex: "rows", render: Y.fmt.num },
-      { title: "股票数", dataIndex: "stocks", render: Y.fmt.num },
+      { title: "股票数", dataIndex: "symbols", render: Y.fmt.num },
       { title: "首个交易日", dataIndex: "first_date" },
       { title: "最后交易日", dataIndex: "last_date" },
     ];

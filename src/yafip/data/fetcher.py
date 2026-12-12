@@ -316,6 +316,9 @@ class Fetcher:
             end = str(params.get("end") or today)[:10]
 
         if start > end:
+            if mode == "incremental":
+                ctx.log("INFO", f"增量水位已是最新（{start} > {end}），无新交易日")
+                return start, end, []
             raise FetchParamError(f"开始日期晚于结束日期：{start} > {end}")
 
         self._ensure_calendar(ctx, market, min(start, start_date), max(end, today))
