@@ -216,6 +216,44 @@ class Repository:
         )
         return dict(row) if row else None
 
+    def instrument_list_dates(self, market: str, symbols: Iterable[str]) -> dict[str, str | None]:
+        """批量读取上市日期（首次增量收窄起点用）；缺失返回空 dict。"""
+        market = require_market(market)
+        wanted = sorted({str(s) for s in symbols})
+        result: dict[str, str | None] = {}
+        for index in range(0, len(wanted), 500):
+            chunk = wanted[index:index + 500]
+            marks = ",".join("?" for _ in chunk)
+            rows = self.db.query(
+                f"SELECT symbol, list_date FROM instrument WHERE market=? AND symbol IN ({marks})",
+                [market, *chunk],
+            )
+            for row in rows:
+                value = row["list_date"]
+                result[str(row["symbol"])] = str(value) if value else None
+        return result
+
+    def known_symbols(self, market: str, symbols: Iterable[str]) -> set[str]:
+        """给定集合中「源侧已知」的标的：instrument 存在或历史上落过行情。
+
+        用于区分“源有全市场数据但目标当日无成交”（上市前/停牌/退市，属合法无数据）
+        与“源根本不覆盖该标的”（格式错误或不在 daily 覆盖范围，必须报错）。
+        """
+        market = require_market(market)
+        wanted = sorted({str(s) for s in symbols})
+        found: set[str] = set()
+        # 每个 chunk 会绑定 2×chunk 个变量：控制在旧版 SQLite 999 参数上限以内
+        for index in range(0, len(wanted), 300):
+            chunk = wanted[index:index + 300]
+            marks = ",".join("?" for _ in chunk)
+            rows = self.db.query(
+                f"SELECT symbol FROM instrument WHERE market=? AND symbol IN ({marks}) "
+                f"UNION SELECT symbol FROM bar_daily WHERE market=? AND symbol IN ({marks})",
+                [market, *chunk, market, *chunk],
+            )
+            found.update(str(row["symbol"]) for row in rows)
+        return found
+
     def instrument_count(self, market: str | None = None) -> int:
         if market:
             return int(self.db.scalar("SELECT COUNT(*) FROM instrument WHERE market=?", (market,), 0))

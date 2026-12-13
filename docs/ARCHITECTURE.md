@@ -92,7 +92,7 @@ POST /api/tasks {task_type, executor, market, params}
 
 `quality.scan` 与 `derived.rebuild` 是人工触发的辅助任务，经 `DataService.create_quality_scan` / `create_derived_rebuild` 直连 `TaskCenter.submit`，**不注册到 ExecutorRegistry**（不出现在「任务提交」表单）；handler 名 `data.quality_scan` / `data.derived_rebuild`，属 `data.*` 命名例外（常规 handler 为 `tasks.*` / `tasks_ak.*`），在 `register_handlers` 中注册。
 
-`derived.rebuild`（规格 `.comate/specs/derived-data-layer/doc.md` §7）：一期只有 `mode=full`，支持 `scope=all|market` 与可选 `symbols`（指定标的同样全量重算）。计算在事务外、逐标的只读快照（指纹与数据同快照），可取消且受 CPU 占空比节流；写入按 market 单事务 `DELETE` → 分批 `INSERT` → 写 `derived_state` → `COMMIT`，复用 `staging.commit_lock()` 提交单写队列，事务内不 checkpoint、不写进度/日志。进度 5% 校验 → 5%→85% 逐标的计算 → 90% 写入 → 100% 完成。目标范围无原始行情、或 CN_A 标的有行情但全历史无有效因子时任务 FAILED 并给中文原因。不引入调度器（I-09）。
+`derived.rebuild`（规格 `.comate/specs/derived-data-layer/doc.md` §7）：一期只有 `mode=full`，支持 `scope=all|market` 与可选 `symbols`（指定标的同样全量重算）。计算在事务外、逐标的只读快照（指纹与数据同快照），可取消且受 CPU 占空比节流；写入按标的分批事务（每批 `DELETE` → 批量 `INSERT` → 写 `derived_state` → `COMMIT`，单标的五周期原子），复用 `staging.commit_lock()` 提交单写队列，事务内不 checkpoint、不写进度/日志。进度 5% 校验 → 5%→85% 逐标的计算 → 90% 写入 → 100% 完成。目标范围无原始行情、或 CN_A 标的有行情但全历史无有效因子时任务 FAILED 并给中文原因。不引入调度器（I-09）。
 
 ## 4. 执行器注册表扩展点（data/executors.py）
 

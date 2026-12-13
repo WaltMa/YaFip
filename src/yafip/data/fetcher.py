@@ -85,7 +85,7 @@ class Fetcher:
                     f"{market} 白名单为空：请先在「白名单管理」添加标的或运行白名单任务"
                 )
 
-        start, end, dates = self._plan(ctx, market, mode, params, today)
+        start, end, dates = self._plan(ctx, market, mode, params, today, codes)
 
         # 任务上下文（单元 manifest 记录真实 task_type/executor，复用按此隔离）
         task_type = "bars.incremental" if mode == "incremental" else "bars.range"
@@ -106,7 +106,11 @@ class Fetcher:
             )
             by_date: dict[str, dict[str, dict]] = {}
             for u in units:
-                by_date.setdefault(u["unit_key"], {})[u["kind"]] = u
+                # 同一 (日期, kind) 可能有多个批次：优先用已落库的 applied 单元，
+                # 避免随机按 batch_id 选到旧的 validated 半成品。
+                current = by_date.setdefault(u["unit_key"], {}).get(u["kind"])
+                if current is None or (current["status"] != "applied" and u["status"] == "applied"):
+                    by_date[u["unit_key"]][u["kind"]] = u
             fetch_dates = []
             for d in dates:
                 covered = by_date.get(d, {})
@@ -287,6 +291,7 @@ class Fetcher:
         mode: str,
         params: dict,
         today: str,
+        codes: set[str],
     ) -> tuple[str, str, list[str]]:
         start_date = self.config.get_str("data.start_date", "2003-12-01")
 
@@ -295,6 +300,15 @@ class Fetcher:
             start = watermark or start_date
             if watermark:
                 start = (date.fromisoformat(start) + timedelta(days=1)).isoformat()
+            elif self.repo.bar_count(market) == 0:
+                # 首次增量且原始层为空：按上市日期收窄起点。否则 2003 年起上市前的
+                # 每个交易日都会“源有数据但 0 命中”，既拖慢首次抓取也会被误判失败。
+                list_dates = self.repo.instrument_list_dates(market, codes)
+                if codes and all(list_dates.get(code) for code in codes):
+                    earliest = min(str(list_dates[code]) for code in codes)
+                    if earliest > start:
+                        ctx.log("INFO", f"按上市日期收窄增量起点：{start} → {earliest}")
+                        start = earliest
             # 增量上限 = 市场本地“今天”：US 交易日相对服务器日期有偏移，不能用服务器 today-1
             # 推导（会把正在交易的美股日期当作已收盘）。已收盘纳入今天；未收盘截止到市场本地
             # 昨日，最终由 latest_open_date 收敛到最近一个已收盘的开市日。
@@ -361,11 +375,24 @@ class Fetcher:
 
         daily_mapped, n_filtered = self._map_filter(daily, market, codes)
         if daily_mapped is None or daily_mapped.empty:
-            # 源有数据但 0 命中目标集合：不再当作成功推进水位——
-            # 可能是 symbol 格式不对或源不覆盖，静默覆盖会让这段历史永久跳过。
+            # 源有数据但 0 命中目标集合：分两种情况——
+            # 1) 目标标的均已知（instrument 存在或历史落过行情）：上市前/停牌/退市等
+            #    合法无成交，按“当日无数据”跳过，水位可正常推进；
+            # 2) 存在源不覆盖的标的（如 symbol 格式错误）：报错，避免静默永久跳过。
+            unknown = sorted(set(codes) - self.repo.known_symbols(market, codes))
+            if not unknown:
+                ctx.log(
+                    "WARN",
+                    f"{trade_date} 源返回 {len(daily)} 行但目标标的均无成交"
+                    "（上市前/停牌/退市等），按无数据处理",
+                )
+                return "done", [], 0, 0, n_filtered, None, symbol_failed
+            listed = "、".join(unknown[:5])
+            more = "…" if len(unknown) > 5 else ""
             return (
                 "failed", [], 0, 0, n_filtered,
                 f"源返回 {len(daily)} 行但 0 命中目标集合（{len(codes)} 个标的），"
+                f"以下 {len(unknown)} 个标的源侧无记录：{listed}{more}。"
                 "请检查 symbol 格式与源覆盖（白名单含源不覆盖标的时增量会持续失败，移除后恢复）",
                 [],
             )
@@ -380,6 +407,7 @@ class Fetcher:
             executor=executor_name, source=self.source.name,
             market=market, dataset=DATASET_BARS, unit_key=trade_date, kind=KIND_BARS,
             df=daily_mapped, params_snapshot={"mode": "bars"}, target_symbols=codes,
+            failed_symbols=symbol_failed,
         )
         errors = self.staging.validate_unit(
             bars_csv, market=market, kind=KIND_BARS,
@@ -432,6 +460,7 @@ class Fetcher:
             executor=executor_name, source=self.source.name,
             market=market, dataset=DATASET_BARS, unit_key=trade_date, kind=KIND_ADJ,
             df=adj_df, params_snapshot={"mode": "bars"}, target_symbols=codes,
+            failed_symbols=symbol_failed,
         )
         errors = self.staging.validate_unit(
             adj_csv, market=market, kind=KIND_ADJ,
@@ -504,13 +533,30 @@ class Fetcher:
                 windows.append((hole_start.isoformat(), end))
             return windows
 
-        # sparse 源：只用开市日判洞；表全空时整窗缺失，单日/短窗口不误报。
-        open_dates = self.repo.open_dates(market, start, end)
-        if len(open_dates) < 2:
-            has_any = self.db.scalar("SELECT COUNT(*) FROM trade_calendar WHERE market=?", (market,), 0)
-            return [(start, end)] if not has_any and not open_dates else []
+        # sparse 源：表全空时整窗缺失；否则补窗口首尾未覆盖段 + 内部大空洞。
+        # 只看窗口内已存开市日会漏掉「日历最大日之后的新交易日」（尾部永远不再补拉）
+        # 和「日历最小日之前的历史」，所以首尾要按全局 MIN/MAX 判断。
+        bounds = self.db.query_one(
+            "SELECT MIN(cal_date) AS first_date, MAX(cal_date) AS last_date "
+            "FROM trade_calendar WHERE market=? AND is_open=1",
+            (market,),
+        )
+        if bounds is None or bounds["first_date"] is None:
+            return [(start, end)]
+        first_date = str(bounds["first_date"])
+        last_date = str(bounds["last_date"])
 
-        windows = []
+        windows: list[tuple[str, str]] = []
+        if start < first_date:
+            head_end = min(date.fromisoformat(first_date) - timedelta(days=1), end_d)
+            if start_d <= head_end:
+                windows.append((start, head_end.isoformat()))
+        if last_date < end:
+            tail_start = max(date.fromisoformat(last_date) + timedelta(days=1), start_d)
+            if tail_start.isoformat() <= end:
+                windows.append((tail_start.isoformat(), end))
+
+        open_dates = self.repo.open_dates(market, start, end)
         for left, right in zip(open_dates, open_dates[1:]):
             l = date.fromisoformat(left)
             r = date.fromisoformat(right)

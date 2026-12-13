@@ -1,4 +1,4 @@
-"""派生层重建：存储层（指纹、单事务写入、回滚）与 derived.rebuild 任务。"""
+"""派生层重建：存储层（指纹、分批写入、回滚）与 derived.rebuild 任务。"""
 from __future__ import annotations
 
 import threading
@@ -71,7 +71,12 @@ def test_fingerprint_is_stable_and_tracks_in_place_edits(tmp_path):
         bars, factors, fingerprint = repo.read_symbol("CN_A", "600519.SH")
         assert fingerprint == before
         assert state.fingerprint_from_frame(bars, factors) == state.fingerprint_from_rows(
-            [tuple(row) for row in db.query("SELECT trade_date, open, high, low, close, vol, amount FROM bar_daily")],
+            [
+                tuple(row) for row in db.query(
+                    "SELECT trade_date, open, high, low, close, pre_close, vol, amount, "
+                    "currency, vol_unit, amount_unit FROM bar_daily"
+                )
+            ],
             [tuple(row) for row in db.query("SELECT trade_date, adj_factor FROM bar_adj_factor")],
         )
 
@@ -97,6 +102,24 @@ def test_fingerprint_ignores_non_positive_factors(tmp_path):
         before = repo.current_fingerprint("CN_A", "600519.SH")
         db.execute("INSERT INTO bar_adj_factor(market, symbol, trade_date, adj_factor) VALUES('CN_A','600519.SH','2024-01-05',0)")
         assert repo.current_fingerprint("CN_A", "600519.SH") == before
+    finally:
+        db.close_all()
+
+
+def test_fingerprint_tracks_pre_close_and_units(tmp_path):
+    """pre_close 参与派生计算、单位列会被复制：任一变化都必须让派生数据显式过期。"""
+    db = make_db(tmp_path)
+    try:
+        seed_symbol(db)
+        repo = DerivedRepository(db)
+        before = repo.current_fingerprint("CN_A", "600519.SH")
+
+        db.execute("UPDATE bar_daily SET pre_close=1.23 WHERE symbol='600519.SH'")
+        after_pre_close = repo.current_fingerprint("CN_A", "600519.SH")
+        assert after_pre_close != before
+
+        db.execute("UPDATE bar_daily SET vol_unit='股' WHERE symbol='600519.SH'")
+        assert repo.current_fingerprint("CN_A", "600519.SH") != after_pre_close
     finally:
         db.close_all()
 
@@ -202,6 +225,44 @@ def test_replace_with_symbols_only_touches_listed_symbols(tmp_path):
         db.close_all()
 
 
+def test_replace_commits_per_symbol_batch_and_keeps_failed_batch(tmp_path):
+    """按标的分批提交：后一批失败只回滚本批，前一批已提交、失败标的保留旧数据。"""
+    db = make_db(tmp_path)
+    try:
+        symbols = [f"60000{i}.SH" for i in range(1, 7)]
+        for symbol in symbols:
+            seed_symbol(db, symbol)
+        repo = DerivedRepository(db)
+
+        first = []
+        for symbol in symbols:
+            first.extend(build_groups(repo, "CN_A", symbol, built_at="2024-03-01T10:00:00"))
+        repo.replace("CN_A", None, first, lock=lock())
+        old = db.scalar(
+            "SELECT MAX(last_built_at) FROM derived_state WHERE symbol=?", (symbols[-1],)
+        )
+        assert old == "2024-03-01T10:00:00"
+
+        second = []
+        for symbol in symbols:
+            second.extend(build_groups(repo, "CN_A", symbol, built_at="2024-03-02T10:00:00"))
+        # 第 6 个标的属于第二批：写 W 周期时非空列写入 NULL，触发约束失败
+        second[-4].frame.loc[:, "first_date"] = None
+        with pytest.raises(Exception, match="NOT NULL"):
+            repo.replace("CN_A", None, second, lock=lock())
+
+        # 前 5 个标的（第一批）已提交，第 6 个标的整批回滚、旧数据仍在
+        assert db.scalar(
+            "SELECT MAX(last_built_at) FROM derived_state WHERE symbol=?", (symbols[4],)
+        ) == "2024-03-02T10:00:00"
+        assert db.scalar(
+            "SELECT MAX(last_built_at) FROM derived_state WHERE symbol=?", (symbols[5],)
+        ) == old
+        assert db.scalar("SELECT COUNT(*) FROM derived_bar WHERE symbol=?", (symbols[5],)) == 7
+    finally:
+        db.close_all()
+
+
 def test_replace_waits_for_commit_queue(tmp_path):
     db = make_db(tmp_path)
     try:
@@ -245,7 +306,7 @@ def test_helpers_on_empty_database(tmp_path):
         assert repo.states() == [] and repo.state_totals("CN_A") == {}
         assert repo.raw_totals("CN_A") == {"rows": 0, "max_date": ""}
         assert repo.latest_bars_task_finished("CN_A") == ""
-        assert repo.current_fingerprint("CN_A", "600519.SH") == "0::0:0:0:0:0:0:0::0"
+        assert repo.current_fingerprint("CN_A", "600519.SH") == "0::0:0:0:0:0:0:0:||:0::0"
         assert repo.load_bars("CN_A", "600519.SH", "D") == []
     finally:
         db.close_all()

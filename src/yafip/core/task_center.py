@@ -237,10 +237,14 @@ class TaskCenter:
         try:
             self._publish(task_id)
             self.append_log(task_id, "INFO", f"任务已提交：{spec.task_type}/{spec.executor}")
-            if not self._try_start(task_id, spec.handler, spec.params):
-                self.append_log(task_id, "INFO", "任务排队中（并发已达上限）")
-                with self._lock:
+            # 抢槽失败与入队必须原子：否则最后一个运行任务可能恰好在这两步之间
+            # release + _pump_waiting（队列为空），本任务再入队后就永远没人启动。
+            with self._lock:
+                started = self._try_start(task_id, spec.handler, spec.params)
+                if not started:
                     self._waiting.append(task_id)
+            if not started:
+                self.append_log(task_id, "INFO", "任务排队中（并发已达上限）")
         except Exception as exc:  # noqa: BLE001 - 编排失败不留下幽灵任务
             # PENDING 已落库但 publish/log/start 异常：清 token 并把任务落终态，
             # 否则该 lock_key 被永久占用，后续同类型任务全部冲突
@@ -263,7 +267,12 @@ class TaskCenter:
         """获取并发许可后启动；失败返回 False（任务进入排队）。"""
         if not self._semaphore.acquire(blocking=False):
             return False
-        self._executor.submit(self._run, task_id, handler, params)
+        try:
+            self._executor.submit(self._run, task_id, handler, params)
+        except Exception:
+            # submit 失败（如线程池已关闭）必须归还许可，否则并发槽位永久泄漏
+            self._semaphore.release()
+            raise
         return True
 
     def _pump_waiting(self) -> None:

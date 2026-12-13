@@ -109,3 +109,47 @@ def test_waiting_task_can_be_killed(tmp_path):
     assert pumped.wait(5), "槽位释放后排队泵应已运行"
     assert center.get(second)["status"] == "KILLED"
     assert center.active_count() == 0
+
+
+def test_queued_task_not_lost_when_slot_frees_before_enqueue(tmp_path, monkeypatch):
+    """抢槽失败与入队必须原子：槽位在两步之间释放也不能丢唤醒。
+
+    复现窗口：B 的 acquire 失败 → A 结束并 _pump_waiting（队列为空）→ B 才入队。
+    修复前 B 永久 PENDING；修复后 _pump_waiting 会在锁内看到已入队的 B。
+    """
+    db = make_db(tmp_path)
+    config = ConfigService(db)
+    config.set_many({"task.max_concurrency": "1"})
+    center = TaskCenter(db, SSEBroker(), config=config)
+    started = threading.Event()
+    release = threading.Event()
+
+    def hold(ctx, params):
+        started.set()
+        release.wait(10)
+        return {}
+
+    center.register("hold", hold)
+    center.register("quick", lambda ctx, params: {"ok": True})
+
+    first = center.submit(_spec("t.first", "CN_A", "hold", "t.first:CN_A"))
+    assert started.wait(5)
+    wait_for(center, first, {"RUNNING"})
+
+    real_try_start = center._try_start
+
+    def racing_try_start(task_id, handler, params):
+        started_ok = real_try_start(task_id, handler, params)
+        if not started_ok:
+            # 在 B 入队之前释放 A，并等它跑完（旧实现此时已空队列 pump 完毕）
+            release.set()
+            wait_for(center, first, {"SUCCESS"})
+        return started_ok
+
+    monkeypatch.setattr(center, "_try_start", racing_try_start)
+    second = center.submit(_spec("t.second", "CN_A", "quick", "t.second:CN_A"))
+
+    record = wait_for(center, second, {"SUCCESS", "FAILED", "KILLED"}, timeout=5.0)
+    assert record["status"] == "SUCCESS", "排队任务丢失：槽位释放后未被启动"
+    center.shutdown()
+    db.close_all()

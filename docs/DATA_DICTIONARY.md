@@ -126,7 +126,7 @@ CN_A 手工新增按 tushare `daily` 实际覆盖正向放行（沪 `6` / 深 `0
 | `error` | 失败原因 |
 | `created_at` | 创建时间 |
 
-复用按 `task_type/executor/symbols 集合` 隔离（批次级 `target_symbols_hash` 指纹，I-11）；VALIDATED 单元 kill 后重跑必须复用，不要手工删 staging。
+复用按 `task_type/executor/symbols 集合` 隔离（批次级 `target_symbols_hash` 指纹，I-11）；含 `failed_symbols` 的单元不完整、禁止复用（重跑强制重抓）。VALIDATED 单元 kill 后重跑必须复用，不要手工删 staging。
 
 ### `task` / `task_log` / `data_quality_issue` — 任务与质量
 
@@ -184,7 +184,7 @@ CN_A 手工新增按 tushare `daily` 实际覆盖正向放行（沪 `6` / 深 `0
 |---|---|
 | `market`, `symbol`, `period` | 复合主键（WITHOUT ROWID） |
 | `built_through` | 一期等于 `last_date`；预留给未来增量模式 |
-| `raw_fingerprint` | 原始层指纹：`bars 行数 : 最大 bar 日期 : open/high/low/close/vol/amount 六列整数化求和 : 因子行数 : 最大因子日期 : 因子整数化求和`。六列都要纳入，才能识别等行数的覆盖修正；整数化 `CAST(x*100 AS INTEGER)` 后用 Python 大整数求和，重建与过期检测复用同一函数 |
+| `raw_fingerprint` | 原始层指纹：`bars 行数 : 最大 bar 日期 : open/high/low/close/pre_close/vol/amount 七列整数化求和 : 单位列（currency/vol_unit/amount_unit 去重值） : 因子行数 : 最大因子日期 : 因子整数化求和`。`pre_close` 参与派生 pre_close/change/pct_chg 计算，单位列会被复制进派生行，因此一并纳入；整数化 `CAST(x*100 AS INTEGER)` 后用 Python 大整数求和，重建与过期检测复用同一函数 |
 | `anchor_factor` / `config_version` / `data_version` | 锚点、内置公式版本、`hash(raw_fingerprint + anchor_factor + config_version)` |
 | `row_count` / `status` / `last_built_at` / `error` | 行数、状态（一期成功写 `success`）、构建时间、错误；`building`/`failed` 为增量模式预留 |
 

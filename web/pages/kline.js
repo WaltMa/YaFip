@@ -415,6 +415,8 @@
     }
 
     function updateMain(id, patch) {
+      // InputNumber 清空时 onChange 收到 null：保留上一个有效周期，避免把 N:null 发给后端
+      if (patch && patch.params && patch.params.N === null) return;
       setMain(
         main.map(function (instance) {
           return instance.id === id ? Object.assign({}, instance, patch) : instance;
@@ -436,7 +438,18 @@
       main.forEach(function (instance) { used[instance.id] = true; });
       let instance;
       if (kind === "MA") {
-        const n = MA_DEFAULTS.find(function (value) { return !used["ma" + value]; }) || 20;
+        // 默认 8 条都在用时不能退回 id=ma20（会与已有实例重复导致后端 400），
+        // 在合法窗口 5–250 内找第一个未使用的周期。
+        let n = MA_DEFAULTS.find(function (value) { return !used["ma" + value]; });
+        if (n === undefined) {
+          for (let candidate = 5; candidate <= 250; candidate += 1) {
+            if (!used["ma" + candidate]) { n = candidate; break; }
+          }
+        }
+        if (n === undefined) {
+          antd.message.info("均线数量已达上限（5–250）");
+          return;
+        }
         instance = { id: "ma" + n, kind: "MA", params: { N: n }, visible: true };
       } else if (kind === "BOLL") {
         if (used.boll) return;
@@ -444,7 +457,12 @@
       } else {
         const definition = (definitionList || definitions).find(function (item) { return item.id === defId; });
         if (!definition) return;
-        instance = { id: "c_" + definition.id, kind: "CUSTOM", def_id: definition.id, name: definition.name, visible: true };
+        const customId = "c_" + definition.id;
+        if (used[customId]) {
+          antd.message.info("该自定义指标已在主图中");
+          return;
+        }
+        instance = { id: customId, kind: "CUSTOM", def_id: definition.id, name: definition.name, visible: true };
       }
       setMain(main.concat([instance]));
     }
@@ -590,6 +608,15 @@
               message="该标的的派生数据尚未构建"
               description="重建任务只覆盖重建时已有行情的标的；新抓取的标的需要重新执行「重建派生数据」。"
               action=${html`<${antd.Button} size="small" onClick=${rebuild}>重建派生数据<//>`}
+            />`
+          : null}
+        ${error && !notBuilt
+          ? html`<${antd.Alert}
+              style=${{ marginBottom: 12 }}
+              type="error"
+              showIcon
+              message="K 线加载失败"
+              description=${error}
             />`
           : null}
         ${kline && kline.stale

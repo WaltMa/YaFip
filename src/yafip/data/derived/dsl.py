@@ -195,14 +195,30 @@ def _window_value(node, label: str) -> int:
     return value
 
 
+def _has_field(node) -> bool:
+    """AST 是否引用了行情字段（用于判断实参是否为序列表达式）。"""
+    kind = node[0]
+    if kind == "field":
+        return True
+    if kind == "call":
+        return any(_has_field(item) for item in node[2])
+    if kind == "bin":
+        return _has_field(node[2]) or _has_field(node[3])
+    if kind == "neg":
+        return _has_field(node[1])
+    return False
+
+
 def _validate(node) -> None:
-    """结构校验：参数个数、窗口参数必须是整数常量。"""
+    """结构校验：参数个数、窗口参数必须是整数常量、序列实参必须引用字段。"""
     if node[0] == "call":
         name, arguments = node[1], node[2]
         if name in WINDOW_FUNCTIONS:
             expected = WINDOW_FUNCTIONS[name][0] + 1
             if len(arguments) != expected:
                 raise DslError(f"{name} 需要 {expected} 个参数")
+            if not _has_field(arguments[0]):
+                raise DslError(f"{name} 的第一个参数必须是序列（字段或函数结果）")
             for item in arguments[1:]:
                 _window_value(item, f"{name} 的窗口参数")
             if name == "SMA":
@@ -213,7 +229,7 @@ def _validate(node) -> None:
             expected = SERIES_FUNCTIONS[name][0]
             if len(arguments) != expected:
                 raise DslError(f"{name} 需要 {expected} 个参数")
-            if name == "CROSS" and any(item[0] == "num" for item in arguments):
+            if name == "CROSS" and any(not _has_field(item) for item in arguments):
                 raise DslError("CROSS 的两个参数都必须是序列")
         for item in arguments:
             _validate(item)
@@ -264,12 +280,43 @@ def _evaluate(node, frame: pd.DataFrame):
 
 def evaluate(expr: str, frame: pd.DataFrame) -> pd.Series:
     """在行情序列上求值，返回与 frame 等长的 Series。"""
-    value = _evaluate(parse(expr), frame)
+    node = parse(expr)
+    try:
+        value = _evaluate(node, frame)
+    except DslError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 用户表达式求值异常统一转为参数错误
+        raise DslError(f"表达式求值失败：{type(exc).__name__}: {exc}") from None
     if not isinstance(value, pd.Series):
         value = pd.Series([value] * len(frame), index=frame.index, dtype="float64")
     return value.astype("float64")
 
 
+def _probe_frame(size: int = 8) -> pd.DataFrame:
+    """创建/更新定义时的确定性试算样本（不依赖数据库）。"""
+    closes = [10.0 + index for index in range(size)]
+    return pd.DataFrame(
+        {
+            "open": [value - 0.1 for value in closes],
+            "high": [value + 0.5 for value in closes],
+            "low": [value - 0.5 for value in closes],
+            "close": closes,
+            "vol": [1000.0 + index for index in range(size)],
+            "amount": [10000.0 + index for index in range(size)],
+        }
+    )
+
+
 def describe(expr: str) -> None:
-    """只做解析与约束校验（创建定义时使用）。"""
-    parse(expr)
+    """解析 + 结构校验 + 样例试算（创建/更新定义时使用）。
+
+    试算用于拦截 `1/0` 这类语法合法但必然求值失败的表达式，
+    避免保存后所有引用该定义的请求都变成 500。
+    """
+    node = parse(expr)
+    try:
+        _evaluate(node, _probe_frame())
+    except DslError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise DslError(f"表达式求值失败：{type(exc).__name__}: {exc}") from None

@@ -142,6 +142,19 @@ def test_hfq_of_aggregated_period_matches_daily_hfq():
     assert week["close_qfq"] * week["anchor_factor"] == pytest.approx(23.0)
 
 
+def test_missing_amount_stays_null_across_periods():
+    """美股无 amount：聚合不能把全 NaN 组求和成 0（未知成交额 ≠ 零成交）。"""
+    daily = make_daily()
+    daily["amount"] = float("nan")
+    periods = build_periods(daily, calendar=CALENDAR, today="2024-03-01")
+
+    assert periods["D"]["amount"].isna().all()
+    for period in ("W", "M", "Q", "Y"):
+        assert periods[period]["amount"].isna().all(), period
+    # vol 正常数据仍按周期求和
+    assert periods["W"]["vol"].tolist() == [500.0, 300.0]
+
+
 def test_empty_daily_returns_empty_frames():
     empty = pd.DataFrame(columns=["trade_date", "open", "high", "low", "close", "pre_close", "vol", "amount"])
     periods = build_periods(adjust(empty, None, market="HK"), calendar=[], today="2024-02-07")

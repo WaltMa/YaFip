@@ -794,6 +794,25 @@ def test_sparse_calendar_ignores_weekends_and_holidays(tmp_path):
     assert source.calendar_calls == [(MARKET, "2025-01-07", "2025-02-28")]
 
 
+def test_sparse_calendar_fetches_missing_head_and_tail(tmp_path):
+    """sparse 源：日历未覆盖窗口首尾时必须补拉（否则新交易日永不进入日历）。"""
+    db, config, repo, whitelist, fetcher = build(tmp_path)
+    db.execute("DELETE FROM trade_calendar WHERE market=?", (MARKET,))
+    seed_calendar(db, MARKET, ["2025-01-02", "2025-01-03"])
+    source = CountingCalendarSource(["2025-01-02", "2025-01-03", "2025-01-06"])
+    fetcher.source = source
+
+    fetcher._ensure_calendar(FakeContext("cal-edges"), MARKET, "2024-12-30", "2025-01-10")
+
+    assert source.calendar_calls == [
+        (MARKET, "2024-12-30", "2025-01-01"),
+        (MARKET, "2025-01-04", "2025-01-10"),
+    ]
+    assert repo.open_dates(MARKET, "2024-12-30", "2025-01-10") == [
+        "2025-01-02", "2025-01-03", "2025-01-06",
+    ]
+
+
 def test_calendar_outside_window_does_not_affect_detection(tmp_path):
     """窗口外的已有日历不参与缺失判定。"""
     db, config, repo, whitelist, fetcher = build(tmp_path)
@@ -812,6 +831,63 @@ def test_calendar_outside_window_does_not_affect_detection(tmp_path):
 # ===========================================================================
 # 水位推进前密度守卫（P0-3 双保险）
 # ===========================================================================
+def _seed_instruments(repo, codes, list_date="2020-01-01"):
+    repo.upsert_instrument(
+        MARKET,
+        [
+            {
+                "symbol": code, "name": code, "asset_type": "STOCK",
+                "exchange": "SZ", "currency": "CNY", "list_date": list_date,
+                "delist_date": None, "status": "L", "ext_json": None,
+            }
+            for code in codes
+        ],
+        source="fake",
+    )
+
+
+def test_zero_hit_for_known_symbols_is_skipped(tmp_path, monkeypatch):
+    """源有全市场数据但目标标的均无成交（上市前/停牌）：按无数据跳过，水位正常推进。"""
+    db, config, repo, whitelist, fetcher = build(tmp_path)
+    _seed_instruments(repo, FakeSource.STOCKS)
+    source = fetcher.source
+    real_daily = source.get_daily
+
+    def only_uncovered(market, trade_date, symbols=None):
+        df = real_daily(market, trade_date, symbols=symbols)
+        temp = df.copy()
+        temp["ts_code"] = "999999.SZ"
+        return temp
+
+    monkeypatch.setattr(source, "get_daily", only_uncovered)
+    ctx = FakeContext("zero-hit-known")
+    result = fetcher.run(ctx, {"market": MARKET, "mode": "incremental"})
+
+    assert result["dates_done"] == 3 and result["dates_failed"] == 0
+    assert repo.sync_state_watermark(MARKET) == "2025-01-06"
+    assert repo.bar_count() == 0
+    assert any(level == "WARN" and "均无成交" in message for level, message in ctx.logs)
+
+
+def test_first_incremental_start_narrowed_by_list_date(tmp_path, monkeypatch):
+    """首次增量按 instrument.list_date 收窄起点，避免上市前的日期空跑。"""
+    db, config, repo, whitelist, fetcher = build(tmp_path)
+    _seed_instruments(repo, FakeSource.STOCKS, list_date="2025-01-03")
+    calls: list[str] = []
+    real_daily = fetcher.source.get_daily
+
+    def record(market, trade_date, symbols=None):
+        calls.append(trade_date)
+        return real_daily(market, trade_date, symbols=symbols)
+
+    monkeypatch.setattr(fetcher.source, "get_daily", record)
+    result = fetcher.run(FakeContext("narrow"), {"market": MARKET, "mode": "incremental"})
+
+    assert calls == ["2025-01-03", "2025-01-06"]
+    assert result["dates_done"] == 2 and result["dates_total"] == 2
+    assert repo.sync_state_watermark(MARKET) == "2025-01-06"
+
+
 def test_watermark_density_guard_rejects_holey_plan(tmp_path, monkeypatch):
     """洞密度清单：数据照常提交，但水位不推进、ERROR 日志 + result.message 提示。"""
     db, config, repo, whitelist, fetcher = build(tmp_path)
@@ -829,6 +905,9 @@ def test_watermark_density_guard_rejects_holey_plan(tmp_path, monkeypatch):
         ("done", [], 0, 0, 0, None, []),
     )
 
+    # 日历源返回空：避免稀疏日历补拉把 FakeSource 的 2025 开市日追加进清单，
+    # 本用例只验证密度守卫（补拉逻辑由日历用例覆盖）。
+    fetcher.source = CountingCalendarSource([])
     ctx = FakeContext("wm-hole")
     set_calls = []
     real_set = repo.set_sync_state

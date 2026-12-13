@@ -2,7 +2,7 @@
 
 重建任务（doc §7）：
 1. 校验（5%）；2. 逐标的计算（5%→85%，事务外，可取消、受 CPU 占空比节流）；
-3. 失败判定；4. 写入（90%，复用 staging 的提交单写队列，按 market 单事务）；5. 返回结果。
+3. 失败判定；4. 写入（90%，复用 staging 的提交单写队列，按标的分批事务）；5. 返回结果。
 计算在事务外完成，写事务尽量短：事务内不调用 checkpoint、不更新进度、不写日志。
 """
 from __future__ import annotations
@@ -335,6 +335,19 @@ class DerivedService:
         if total > max_rows:
             raise DerivedParamError(f"导出行数 {total} 超过上限 {max_rows}，请缩小标的范围或时间区间")
         columns = indicators.instance_columns(instances)
+        # 自定义定义必须在开始流式响应前解析完：否则 StreamingResponse 已发出
+        # 200 和表头后才抛错，客户端只能拿到截断的 CSV。
+        custom_ids: set[str] = set()
+        for item in instances:
+            if str(item.get("kind") or "").upper() == "CUSTOM":
+                def_id = str(item.get("def_id") or "").strip()
+                if not def_id:
+                    raise DerivedParamError("自定义指标实例缺少 def_id")
+                custom_ids.add(def_id)
+        if custom_ids:
+            missing = sorted(custom_ids - set(self.definitions.custom_exprs(custom_ids)))
+            if missing:
+                raise DerivedParamError(f"自定义指标不存在或已停用：{'、'.join(missing)}")
         return {
             "market": market, "pool": pool, "period": period, "adj_mode": adj_mode,
             "start": start, "end": end, "instances": instances, "columns": columns,

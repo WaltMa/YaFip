@@ -3,7 +3,7 @@
 写入约束：
 - 由 `derived.rebuild` 任务调用，不属于 I-01 约束的原始行情表；
 - 必须复用 staging 的提交单写队列（I-14），与 staging 提交串行；
-- 按 market（或指定标的）在一个事务内先删后写，失败整体回滚，旧派生数据保留；
+- 按标的分批事务先删后写：单标的五周期原子，失败只回滚当前批，旧派生数据保留；
 - 写事务内不更新进度、不写日志（未提交前对其他连接不可见，回滚时还会丢失）。
 """
 from __future__ import annotations
@@ -20,6 +20,10 @@ from yafip.data.derived import state
 from yafip.data.derived.aggregate import DERIVED_COLUMNS
 
 BATCH_SIZE = 20_000
+# 重建写入每批标的数：单事务过大会长时间持有 SQLite 写锁，
+# 阻塞任务 kill/progress/log 等直写（busy_timeout 后 database is locked）。
+# 每批按标的粒度提交，单个标的的五个周期仍保持原子替换。
+REPLACE_BATCH_SYMBOLS = 5
 BAR_SELECT = (
     "SELECT trade_date, open, high, low, close, pre_close, vol, amount, currency, vol_unit, amount_unit "
     "FROM bar_daily WHERE market=? AND symbol=? ORDER BY trade_date"
@@ -28,7 +32,8 @@ FACTOR_SELECT = (
     "SELECT trade_date, adj_factor FROM bar_adj_factor WHERE market=? AND symbol=? ORDER BY trade_date"
 )
 FINGERPRINT_BAR_SELECT = (
-    "SELECT trade_date, open, high, low, close, vol, amount FROM bar_daily WHERE market=? AND symbol=?"
+    "SELECT trade_date, open, high, low, close, pre_close, vol, amount, "
+    "currency, vol_unit, amount_unit FROM bar_daily WHERE market=? AND symbol=?"
 )
 FINGERPRINT_FACTOR_SELECT = "SELECT trade_date, adj_factor FROM bar_adj_factor WHERE market=? AND symbol=?"
 INSERT_BAR = (
@@ -208,24 +213,53 @@ class DerivedRepository:
         *,
         lock,
     ) -> dict[str, int]:
-        """单事务替换派生行并写状态；`symbols=None` 表示整个市场。
+        """分批替换派生行并写状态；`symbols=None` 表示整个市场。
 
+        每次事务按标的粒度（REPLACE_BATCH_SYMBOLS）提交：单个标的的五个周期原子替换，
+        不同标的之间允许部分完成；全市场重建会先清理已无原始行情的标的。
         调用方必须传入 staging 的提交单写队列（lock），且不要在本方法内做进度/日志写入。
         """
         written: dict[str, int] = {}
+        by_symbol: dict[str, list[BuiltGroup]] = {}
+        for group in groups:
+            by_symbol.setdefault(group.symbol, []).append(group)
+        targets = list(symbols) if symbols is not None else sorted(by_symbol)
+
         with lock:
-            with self.db.tx() as conn:
-                if symbols is None:
-                    conn.execute("DELETE FROM derived_bar WHERE market=?", (market,))
-                    conn.execute("DELETE FROM derived_state WHERE market=?", (market,))
-                else:
-                    for symbol in symbols:
-                        conn.execute("DELETE FROM derived_bar WHERE market=? AND symbol=?", (market, symbol))
-                        conn.execute("DELETE FROM derived_state WHERE market=? AND symbol=?", (market, symbol))
-                for group in groups:
-                    conn.executemany(INSERT_BAR, self._rows(market, group))
-                    conn.execute(UPSERT_STATE, self._state_row(market, group))
-                    written[group.period] = written.get(group.period, 0) + len(group.frame)
+            if symbols is None:
+                # 全量重建语义：不在本次目标中的旧标的（原始行情已删除）一并清理
+                existing = {
+                    str(row["symbol"]) for row in self.db.query(
+                        "SELECT symbol FROM derived_bar WHERE market=? "
+                        "UNION SELECT symbol FROM derived_state WHERE market=?",
+                        (market, market),
+                    )
+                }
+                stale = sorted(existing - set(by_symbol))
+                if stale:
+                    with self.db.tx() as conn:
+                        for symbol in stale:
+                            conn.execute(
+                                "DELETE FROM derived_bar WHERE market=? AND symbol=?", (market, symbol)
+                            )
+                            conn.execute(
+                                "DELETE FROM derived_state WHERE market=? AND symbol=?", (market, symbol)
+                            )
+
+            for index in range(0, len(targets), REPLACE_BATCH_SYMBOLS):
+                chunk = targets[index:index + REPLACE_BATCH_SYMBOLS]
+                with self.db.tx() as conn:
+                    for symbol in chunk:
+                        conn.execute(
+                            "DELETE FROM derived_bar WHERE market=? AND symbol=?", (market, symbol)
+                        )
+                        conn.execute(
+                            "DELETE FROM derived_state WHERE market=? AND symbol=?", (market, symbol)
+                        )
+                        for group in by_symbol.get(symbol, ()):
+                            conn.executemany(INSERT_BAR, self._rows(market, group))
+                            conn.execute(UPSERT_STATE, self._state_row(market, group))
+                            written[group.period] = written.get(group.period, 0) + len(group.frame)
         return written
 
     @staticmethod

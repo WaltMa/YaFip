@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import date, timedelta
 from typing import Any
 
@@ -143,7 +144,8 @@ def dry_run(body: DryRunBody):
             "ok": True,
             "expr": body.expr,
             "panel": body.panel,
-            "sample": [None if value != value else value for value in sample],
+            # NaN 与 ±inf 都不能进 JSON（allow_nan=False 会 500），统一映射为 null
+            "sample": [value if math.isfinite(value) else None for value in sample],
         }
     )
 

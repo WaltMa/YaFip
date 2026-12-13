@@ -135,6 +135,9 @@ class TushareSource(DataSource):
                 # tushare 官方客户端未暴露 server 参数，且默认地址是明文 http；
                 # 无论是否配置自定义网关都必须显式设置，失败即 fail-closed。
                 target_url = (api_url or DEFAULT_API_URL).rstrip("/")
+                # 兼容历史脏配置（保存时未带 scheme）：requests 需要完整 URL
+                if "://" not in target_url:
+                    target_url = "https://" + target_url
                 try:
                     client._DataApi__http_url = target_url
                 except Exception as exc:  # noqa: BLE001 - 内部结构变更不得静默回退明文地址

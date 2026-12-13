@@ -155,6 +155,23 @@ def test_api_url_restricted_to_https_or_localhost(tmp_path):
     assert put(None).status_code == 200
 
 
+def test_api_url_without_scheme_is_normalized_before_saving(tmp_path):
+    """校验允许省略 scheme，但落库必须是完整 https 地址，否则 requests MissingSchema。"""
+    db = make_db(tmp_path)
+    client, repo = make_client(db)
+
+    response = client.put(
+        "/api/datasources/tushare",
+        json={"token": "token-123456", "api_url": "api.tushare.pro/dataapi"},
+    )
+    assert response.status_code == 200
+    assert repo.get_datasource("tushare")["api_url"] == "https://api.tushare.pro/dataapi"
+
+    assert client.put(
+        "/api/datasources/tushare", json={"api_url": "https://"}
+    ).status_code == 400
+
+
 def test_test_connection_requires_token(tmp_path):
     db = make_db(tmp_path)
     client, _ = make_client(db)
@@ -204,6 +221,12 @@ def test_tushare_source_custom_api_url(tmp_path, monkeypatch):
     monkeypatch.setattr("tushare.pro_api", lambda token, timeout=None: FakePro())
     client = source._pro()
     assert client._DataApi__http_url == "http://127.0.0.1:9999/gateway", "尾部斜杠应被去掉"
+
+    # 历史脏配置（无 scheme）也要在读取时补全，避免 MissingSchema
+    repo.save_datasource("tushare", token="token-123456", api_url="api.tushare.pro/dataapi")
+    source = TushareSource(repo, ConfigService(db))
+    client = source._pro()
+    assert client._DataApi__http_url == "https://api.tushare.pro/dataapi"
 
 
 def test_tushare_test_connection_uses_single_light_interface(tmp_path, monkeypatch):

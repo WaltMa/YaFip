@@ -29,6 +29,8 @@ def _validate_api_url(url: str | None) -> None:
         raise ApiError("api_url 不是合法 URL", "1002", 400) from None
     scheme = (parts.scheme or "https").lower()
     hostname = (parts.hostname or "").lower()
+    if not hostname:
+        raise ApiError("api_url 缺少主机名", "1002", 400)
     if scheme == "https":
         return  # 官方 / 自定义 https 网关均可（token 走 TLS）
     if scheme == "http" and hostname in _LOCAL_HOSTS:
@@ -111,6 +113,11 @@ def save_datasource(name: str, body: DatasourceBody, request: Request):
     api_url = body.api_url if meta.supports_api_url else None
     rpm_limit = body.rpm_limit if meta.supports_rpm else None
     if api_url is not None:
+        api_url = api_url.strip()
+        # 校验时允许省略 scheme（按 https 理解），落库必须写规范化后的完整地址，
+        # 否则 requests 会因 MissingSchema 让所有后续抓取失败。
+        if api_url and "://" not in api_url:
+            api_url = "https://" + api_url
         _validate_api_url(api_url)
     ctx.repo.save_datasource(
         name,

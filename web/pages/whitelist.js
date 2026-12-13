@@ -153,7 +153,17 @@
         antd.message.info("港美股无市值数据源，白名单需手工维护");
         return;
       }
-      const threshold_wan = Number((ruleForm.getFieldValue && ruleForm.getFieldValue("value")) || 50) * 10000;
+      // 输入框为空时回退到已加载的配置门槛（默认 200 亿），不能再用旧的 50 亿兜底：
+      // 白名单只进不出，误按低门槛提交会把大量标永久加入。
+      const fieldValue = ruleForm.getFieldValue && ruleForm.getFieldValue("value");
+      const thresholdYi = fieldValue === undefined || fieldValue === null || fieldValue === ""
+        ? cfg.threshold_yi
+        : fieldValue;
+      if (thresholdYi === undefined || thresholdYi === null || !Number.isFinite(Number(thresholdYi))) {
+        antd.message.warning("门槛尚未加载，请稍后重试或先保存门槛");
+        return;
+      }
+      const threshold_wan = Number(thresholdYi) * 10000;
       Y.confirm(
         "更新白名单",
         "将读取「" + market + "」最新市值指标（total_mv），按门槛 > " + Y.fmt.num(threshold_wan) +

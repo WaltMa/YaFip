@@ -16,6 +16,7 @@ import json
 import os
 import shutil
 import threading
+import time
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -110,8 +111,13 @@ class StagingStore:
         params_snapshot: dict[str, Any],
         columns: list[str] | None = None,
         target_symbols: Any = None,
+        failed_symbols: list[dict] | None = None,
     ) -> Path:
-        """写单元 CSV + 登记 manifest；返回 CSV 路径。"""
+        """写单元 CSV + 登记 manifest；返回 CSV 路径。
+
+        failed_symbols：该单元抓取时源侧失败的标的（akshare 部分成功）。记录到 manifest
+        后 reusable_units 会拒绝复用含失败标的的单元，重跑时强制重抓补齐。
+        """
         batch_dir = self._batch_dir(dataset, market, batch_id)
         batch_dir.mkdir(parents=True, exist_ok=True)
         cols = columns or list(df.columns)
@@ -140,6 +146,10 @@ class StagingStore:
         # 单元标的集合只存指纹（全等比较即可）；旧版 manifest 的完整 symbols 列表
         # 会让每个单元多出约 15KB，随单元数增长导致每次状态更新重写几十 MB。
         symbols = sorted({str(s) for s in df["symbol"].dropna().unique()}) if "symbol" in df.columns else []
+        failed = sorted({
+            str(item.get("symbol")) for item in (failed_symbols or [])
+            if isinstance(item, dict) and item.get("symbol")
+        })
         manifest["units"][csv_path.name] = {
             "unit_key": unit_key,
             "kind": kind,
@@ -150,6 +160,8 @@ class StagingStore:
             "symbol_count": len(symbols),
             "status": CREATED,
             "error": None,
+            # 非空表示该单元缺标的：不得复用于增量重跑（否则缺失会被永久固化）
+            "failed_symbols": failed,
         }
         self._save_manifest(dataset, market, batch_id, manifest)
         self._sync_batch_table(batch_id, manifest)
@@ -157,9 +169,20 @@ class StagingStore:
 
     def _load_manifest(self, dataset: str, market: str, batch_id: str) -> dict | None:
         path = self._manifest_path(dataset, market, batch_id)
-        if not path.exists():
-            return None
-        return json.loads(path.read_text(encoding="utf-8"))
+        for attempt in range(5):
+            try:
+                if not path.exists():
+                    return None
+                return json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                # 并发清理刚删掉批次目录：按“无 manifest”处理
+                return None
+            except PermissionError:
+                # Windows：另一线程正要原子替换 manifest，短暂重试
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
+        return None
 
     def _save_manifest(self, dataset: str, market: str, batch_id: str, manifest: dict) -> None:
         path = self._manifest_path(dataset, market, batch_id)
@@ -167,7 +190,16 @@ class StagingStore:
         # 状态更新会频繁整体重写：紧凑 JSON 避免 indent 放大体积（旧版 24MB → 约 0.3MB）
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, path)  # 同目录原子替换，读者永远看到完整旧版或完整新版
+        # 同目录原子替换，读者永远看到完整旧版或完整新版。
+        # Windows 上若有并发读者尚未关闭文件，os.replace 会抛 PermissionError，做有界重试。
+        for attempt in range(6):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
 
     def _sync_batch_table(self, batch_id: str, manifest: dict) -> None:
         total = sum(u["rows"] for u in manifest["units"].values())
@@ -393,13 +425,6 @@ class StagingStore:
                                 unit=record.get("unit"), as_of_date=record.get("as_of_date"),
                                 source=source,
                             )
-            # COMMIT 成功后才标 applied：若在 COMMIT 前写 manifest，断电/硬杀会留下
-            # “已 applied 但 DB 无数据”的假象，下次增量会跳过该日并推进水位 → 永久数据空洞。
-            for csv_path, _kind in units:
-                self.mark_unit_status(
-                    dataset, market, csv_path.parent.name, csv_path.name, APPLIED,
-                    applied_at=now_iso(),
-                )
         except Exception as exc:  # noqa: BLE001
             # 回滚由 tx() 负责；标记失败单元，文件保留供人工核对与重跑
             for csv_path, _kind in units:
@@ -411,11 +436,35 @@ class StagingStore:
                 except StagingError:
                     pass
             raise StagingError(f"staging 提交失败（已回滚）：{exc}") from exc
+
+        # COMMIT 成功后才标 applied：若在 COMMIT 前写 manifest，断电/硬杀会留下
+        # “已 applied 但 DB 无数据”的假象，下次增量会跳过该日并推进水位 → 永久数据空洞。
+        # 该循环必须在回滚 try 之外：数据已提交，标记失败只能告警，绝不能反报“已回滚”。
+        mark_errors: list[str] = []
+        for csv_path, _kind in units:
+            try:
+                self.mark_unit_status(
+                    dataset, market, csv_path.parent.name, csv_path.name, APPLIED,
+                    applied_at=now_iso(),
+                )
+            except Exception as exc:  # noqa: BLE001 - 提交结果不可被状态标记失败改写
+                mark_errors.append(f"{csv_path.name}: {type(exc).__name__}: {exc}")
+        if mark_errors and self.audit is not None:
+            try:
+                self.audit.write(
+                    "staging.mark_applied_failed", ",".join(sorted(batches)),
+                    "; ".join(mark_errors)[:500],
+                )
+            except Exception:  # noqa: BLE001 - 告警失败不影响提交结果
+                pass
         if self.audit is not None:
-            self.audit.write(
-                "staging.commit", ",".join(sorted(batches)),
-                f"units={len(units)} market={market}",
-            )
+            try:
+                self.audit.write(
+                    "staging.commit", ",".join(sorted(batches)),
+                    f"units={len(units)} market={market}",
+                )
+            except Exception:  # noqa: BLE001 - 审计写失败不得反报已成功的提交
+                pass
         return len(units)
 
     # ------------------------------------------------------------------
@@ -461,6 +510,9 @@ class StagingStore:
                 if unit["status"] not in (VALIDATED, APPLIED):
                     continue
                 if kinds and unit["kind"] not in kinds:
+                    continue
+                # 含失败标的的单元不完整：复用会让缺失永久固化，强制重抓
+                if unit.get("failed_symbols"):
                     continue
                 # 新批次用批次级 target_symbols_hash 比对；旧批次没有该字段时
                 # 退回单元级比对（兼容旧 manifest 的完整 symbols 列表/指纹）。
@@ -534,8 +586,16 @@ class StagingStore:
                         continue
                     manifest = self._load_manifest(dataset_dir.name, market, batch_dir.name)
                     if manifest is None:
-                        self._remove_batch_dir(batch_dir)
-                        removed += 1
+                        # 无 manifest 可能是另一任务 write_unit 的半成品
+                        # （mkdir → 写 CSV → 最后写 manifest）。只清理超过保留期的目录，
+                        # 否则成功回调触发的并发清理会删掉正在写入的单元。
+                        try:
+                            dir_date = date.fromtimestamp(batch_dir.stat().st_mtime).isoformat()
+                        except FileNotFoundError:
+                            continue
+                        if dir_date < cutoff:
+                            self._remove_batch_dir(batch_dir)
+                            removed += 1
                         continue
                     created = str(manifest.get("created_at") or "")[:10]
                     task_type = manifest.get("task_type")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pandas as pd
@@ -79,6 +80,74 @@ def test_batch_target_symbols_hash_drives_reuse(tmp_path):
     )
     assert len(store.reusable_units(DATASET_BARS, MARKET, symbols=targets, **kwargs)) == 1
     assert store.reusable_units(DATASET_BARS, MARKET, symbols={"600519.SH"}, **kwargs) == []
+
+
+def test_reusable_units_skips_units_with_failed_symbols(tmp_path):
+    """含失败标的的 validated 单元不完整，重跑必须重抓而不是复用。"""
+    db, repo, store = make_store(tmp_path)
+    targets = {"600519.SH", "000001.SZ"}
+    csv = store.write_unit(
+        batch_id="b-partial", task_id="t1", task_type="bars.incremental",
+        executor="tushare.bars.incremental", source="tushare", market=MARKET,
+        dataset=DATASET_BARS, unit_key="2025-01-02", kind=KIND_BARS,
+        df=_bars_df(), params_snapshot={}, target_symbols=targets,
+        failed_symbols=[{"symbol": "000001.SZ", "error": "RuntimeError: 接口异常"}],
+    )
+    store.mark_unit_status(DATASET_BARS, MARKET, "b-partial", csv.name, VALIDATED)
+    manifest = json.loads((csv.parent / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["units"][csv.name]["failed_symbols"] == ["000001.SZ"]
+
+    assert store.reusable_units(
+        DATASET_BARS, MARKET, kinds=(KIND_BARS,),
+        task_type="bars.incremental", executor="tushare.bars.incremental",
+        symbols=targets,
+    ) == []
+
+
+def test_cleanup_keeps_fresh_manifestless_batch_dir(tmp_path):
+    """无 manifest 的目录可能是另一任务正在 write_unit，未过保留期不得删除。"""
+    db, repo, store = make_store(tmp_path)
+    batch_dir = store.root / DATASET_BARS / MARKET / "in-progress"
+    batch_dir.mkdir(parents=True)
+    (batch_dir / "unit_2025-01-02_bars.csv").write_text(
+        "symbol,trade_date\n600519.SH,2025-01-02\n", encoding="utf-8"
+    )
+
+    assert store.cleanup(30, {}) == 0
+    assert batch_dir.exists()
+
+    # 超过保留期的孤儿目录仍会清理
+    os.utime(batch_dir, (0, 0))
+    assert store.cleanup(30, {}) == 1
+    assert not batch_dir.exists()
+
+
+def test_commit_result_not_rewritten_when_applied_marking_fails(tmp_path, monkeypatch):
+    """COMMIT 成功后标记 applied 失败只告警：不得反报“已回滚”或失败单元。"""
+    db, repo, store = make_store(tmp_path)
+    csv = store.write_unit(
+        batch_id="b-mark-fail", task_id="t1", task_type="bars.range",
+        executor="tushare.bars.range", source="tushare", market=MARKET,
+        dataset=DATASET_BARS, unit_key="2025-01-02", kind=KIND_BARS,
+        df=_bars_df(), params_snapshot={},
+    )
+    store.mark_unit_status(DATASET_BARS, MARKET, "b-mark-fail", csv.name, VALIDATED)
+    real = store.mark_unit_status
+
+    def flaky(dataset, market, batch_id, file_name, status, **kwargs):
+        if status == APPLIED:
+            raise PermissionError("manifest 正被并发读者占用")
+        return real(dataset, market, batch_id, file_name, status, **kwargs)
+
+    monkeypatch.setattr(store, "mark_unit_status", flaky)
+    committed = store.commit_units(
+        DATASET_BARS, MARKET, [(csv, KIND_BARS)],
+        source="tushare", currency="CNY", vol_unit="手", amount_unit="千元",
+    )
+    assert committed == 1
+    assert repo.bar_count() == 1, "标记失败不得回滚已提交数据"
+    manifest = json.loads((csv.parent / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["units"][csv.name]["status"] == VALIDATED
 
 
 def test_validate_bars_rules(tmp_path):

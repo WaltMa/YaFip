@@ -327,6 +327,18 @@ def test_dry_run_returns_sample_or_chinese_error(stack):
     assert failed.status_code == 400 and "取值应在" in failed.json()["message"]
 
 
+def test_dry_run_maps_non_finite_values_to_null(stack):
+    """CLOSE/0 产生 +inf：必须映射 null 返回 200，不能触发 JSON 序列化 500。"""
+    response = stack.client.post("/api/derived/indicators/dry-run", json={"expr": "CLOSE/0"})
+    assert response.status_code == 200
+    sample = response.json()["data"]["sample"]
+    assert len(sample) == 60 and all(value is None for value in sample)
+
+    # 纯数字除零在求值阶段失败，返回中文参数错误
+    failed = stack.client.post("/api/derived/indicators/dry-run", json={"expr": "1/0"})
+    assert failed.status_code == 400 and failed.json()["code"] == 4001
+
+
 # ---------------------------------------------------------------------------
 # 看盘模板
 # ---------------------------------------------------------------------------
@@ -489,6 +501,29 @@ def test_export_rejects_when_row_limit_exceeded(stack):
     )
     assert response.status_code == 400
     assert response.json()["code"] == 4001 and "上限" in response.json()["message"]
+
+
+def test_export_rejects_missing_custom_definition_before_streaming(stack):
+    """已软删的自定义指标必须在流式响应开始前拒绝，而不是返回截断 CSV。"""
+    seed_series(stack.db, "600519.SH", [10.0 + index for index in range(30)])
+    stack.rebuild({})
+    created = stack.client.post(
+        "/api/derived/indicators", json={"name": "临时", "expr": "MA(CLOSE,5)"}
+    ).json()["data"]
+    assert stack.client.delete(f"/api/derived/indicators/{created['id']}").status_code == 200
+
+    response = stack.client.get(
+        "/api/derived/export",
+        params={
+            "market": "CN_A", "symbols": "600519.SH",
+            "start": "2024-01-01", "end": "2024-12-31",
+            "indicators": json.dumps([{"id": "c", "kind": "CUSTOM", "def_id": created["id"]}]),
+        },
+    )
+    assert response.status_code == 400
+    assert response.json()["code"] == 4001
+    assert "不存在或已停用" in response.json()["message"]
+    assert response.headers["content-type"].startswith("application/json")
 
 
 def test_export_before_rebuild_returns_4002(stack):

@@ -76,6 +76,9 @@ def test_lower_case_and_whitespace_are_accepted():
         ("MA(CLOSE, 2.5)", "整数常量"),
         ("MA(CLOSE, 0)", "取值应在"),
         ("MA(CLOSE, 1001)", "取值应在"),
+        ("MA(1,5)", "第一个参数必须是序列"),
+        ("REF(2,1)", "第一个参数必须是序列"),
+        ("1/0", "求值失败"),
         ("SMA(CLOSE, 3, 5)", "权重"),
         ("CROSS(CLOSE)", "参数"),
         ("CROSS(CLOSE, 1)", "序列"),
@@ -114,6 +117,12 @@ def test_limits_boundaries_are_inclusive():
 def test_division_by_zero_does_not_raise():
     values = dsl.evaluate("CLOSE/(MA(CLOSE,5)-MA(CLOSE,5))", make_frame())
     assert len(values) == 40
+
+
+def test_runtime_arithmetic_errors_are_wrapped_as_dsl_error():
+    """语法合法但必然求值失败的表达式（如 1/0）不得以 ZeroDivisionError 冒到 500。"""
+    with pytest.raises(DslError, match="求值失败"):
+        dsl.evaluate("1/0", make_frame())
 
 
 def test_custom_indicator_through_compute():

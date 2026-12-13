@@ -102,8 +102,9 @@ def _aggregate(daily: pd.DataFrame, period: str, calendar: list[str], today: str
         out[f"pre_close_{suffix}"] = grouped[f"pre_close_{suffix}"].first().to_numpy()
     previous_close = out["close_qfq"].shift(1)
     out["pre_close_qfq"] = previous_close.where(previous_close.notna(), out["pre_close_qfq"])
-    out["vol"] = grouped["vol"].sum().to_numpy()
-    out["amount"] = grouped["amount"].sum().to_numpy()
+    # min_count=1：全 NaN 组保留 NaN（写入为 NULL），不能把“未知成交额”聚合为 0
+    out["vol"] = grouped["vol"].sum(min_count=1).to_numpy()
+    out["amount"] = grouped["amount"].sum(min_count=1).to_numpy()
     for name in ("currency", "vol_unit", "amount_unit"):
         out[name] = grouped[name].first().to_numpy()
     out["adj_factor"] = grouped["adj_factor"].last().to_numpy()
