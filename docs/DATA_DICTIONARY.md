@@ -6,7 +6,7 @@
 
 ## 1. 全局口径
 
-**市场与单位**（`data/tasks/policy.py:market_units`，写入时显式落库，无全局隐式约定）：
+**市场与单位**（`src/yafip/data/tasks/policy.py` 的 `market_units`，写入时显式落库，无全局隐式约定）：
 
 | market | currency | vol_unit | amount_unit |
 |---|---|---|---|
@@ -14,11 +14,11 @@
 | HK | HKD | 股 | 港元 |
 | US | USD | 股 | 美元 |
 
-库中实际分布已核对与上表一致（`bar_daily` 三组各 1,625,419 / 5 / 5 行）。
+库中实际分布应与上表一致（以 `bar_daily` 按 `currency/vol_unit/amount_unit` 分组查询为准，不一致属 I-15 缺陷）。
 
 **复权**（`resolve_adj_policy`）：CN_A → `FACTOR`（tushare `adj_factor`，查询时 CTE 计算前/后复权）；HK/US → `NONE` + 占位因子 `1.0`（源不提供复权）。`adj_factor > 0` 是硬约束（I-17）。
 
-**资产类型**（`data/market.py:infer_asset_type`，仅 **executor 边界**推断，用于 `instrument.asset_type` 标注，**不作白名单门禁**，见 I-23）：CN_A 的 SH `000/880/888/899/999` → `INDEX`，SH `51/56/58`、SZ `15/16` → `ETF`，SH `6`、SZ `00/30`、全部 BJ → `STOCK`；HK/US 一律 `STOCK`。DDL 注释列 `STOCK/ETF/INDEX/VIX`，VIX 尚未接入；当前库 5583 行全为 `STOCK`。该函数对 501/508/526/180 等基金/REITs 段有漏判，故白名单门禁走正向覆盖规则而非它。
+**资产类型**（`src/yafip/data/market.py` 的 `infer_asset_type`，仅 **executor 边界**推断，用于 `instrument.asset_type` 标注，**不作白名单门禁**，见 I-23）：CN_A 的 SH `000/880/888/899/999` → `INDEX`，SH `51/56/58`、SZ `15/16` → `ETF`，SH `6`、SZ `00/30`、全部 BJ → `STOCK`；HK/US 一律 `STOCK`。DDL 注释列 `STOCK/ETF/INDEX/VIX`，VIX 尚未接入；实际取值以库内查询为准。该函数对 501/508/526/180 等基金/REITs 段有漏判，故白名单门禁走正向覆盖规则而非它。
 
 **来源**：`source` 字段在各表中的取值不同——行情/元数据为数据源名（`tushare` / `akshare`），任务为 `manual` / `system`，白名单为 `rule` / `manual`。不要混用。
 
@@ -28,7 +28,7 @@
 
 | 字段 | 口径 |
 |---|---|
-| `app_config.key` | 配置键；`datasource.{name}.{field}` 命名空间存 token 等（仅页面读写，`/api/config` 过滤，I-08）；其它键见 `config.DEFAULTS` |
+| `app_config.key` | 配置键；`datasource.{name}.{field}` 命名空间存 token 等（仅页面读写，`/api/config` 过滤，I-08）；其它键见 `src/yafip/config.py` 的 `DEFAULTS` |
 | `app_config.value` | 配置值，TEXT 存储（数值/布尔按 VALIDATORS 解析，拒绝 nan/inf） |
 | `app_config.updated_at` | 最近修改时间 |
 | `audit_log.id` | 自增主键 |
@@ -59,7 +59,7 @@
 | `instrument_metric.source` | 数据源名 |
 | `instrument_metric.updated_at` | 最近更新时间 |
 
-当前库：`metric_key` 仅 `total_mv`，5580 行，单位 `万元`。指数/VIX 无市值则不写行。
+当前实现：`metric_key` 仅 `total_mv`，单位 `万元`。指数/VIX 无市值则不写行。
 
 ### `bar_daily` / `bar_adj_factor` — 行情（权威，仅经 staging 写入）
 
@@ -75,7 +75,7 @@
 | `bar_adj_factor.adj_type` | `FACTOR`（tushare 真实因子）/ `NONE`（源无因子，占位）；DDL 注释中的 `SPLIT` 当前未使用 |
 | `bar_adj_factor.market`, `symbol`, `trade_date` | 复合主键（WITHOUT ROWID），与 `bar_daily` 一一对齐 |
 
-当前库：`adj_type` 分布 `FACTOR` 1,654,805 行 / `NONE` 10 行。`bar_adj_factor` 行数略多于 `bar_daily` 属正常（不同批次覆盖节奏）。
+实际 `adj_type` 分布以查询为准（CN_A 为 `FACTOR`，HK/US 为 `NONE`）；`bar_adj_factor` 行数略多于 `bar_daily` 属正常（不同批次覆盖节奏）。
 
 ### `trade_calendar` — 交易日历
 
@@ -85,7 +85,7 @@
 | `is_open` | 1 开市 / 0 休市；tushare `trade_cal` 返回**全自然日（dense）**，akshare 指数日K只返回开市日（sparse） |
 | `pretrade_date` | 上一开市日；源提供则填，可能为空 |
 
-日历按**缺失窗口**补拉（I-22）：dense 源按"自然日无行"判洞，sparse 源按相邻开市日间隔 >31 自然日判洞；水位推进前有密度守卫（跨年 <150 交易日/年不推进）。
+日历只按**缺失窗口**补拉；水位推进前有密度守卫。判定与分段规则以 `docs/INVARIANTS.md` I-22 为唯一规范源。
 
 ### `whitelist_member` — 白名单
 
@@ -99,7 +99,7 @@
 | `source` | `rule`（自动）/ `manual`（手工） |
 | `computed_at` | 入选时间（非空） |
 
-CN_A 手工新增按 tushare `daily` 实际覆盖正向放行（沪 `6` / 深 `00,30` / 全部 BJ），其余 ETF/基金/REITs/指数入口拒绝（I-23）；当前库 562 行全为 `rule`。
+CN_A 手工新增门禁见 `docs/INVARIANTS.md` I-23。
 
 ### `sync_state` — 增量水位
 
@@ -110,7 +110,7 @@ CN_A 手工新增按 tushare `daily` 实际覆盖正向放行（沪 `6` / 深 `0
 | `last_success_at` | 最近一次成功推进时间 |
 | `status` | 最近同步状态；当前库为 `ok` |
 
-**水位与白名单内容解耦**：白名单变动不影响水位；`range/full/repair` 永不推进；水位已最新时增量空窗口 no-op 成功。不要手工改此表（见 `RUNBOOK.md` §2）。
+**水位与白名单内容解耦**（脱钩、`range/full/repair` 不推进、空窗口 no-op 等语义见 I-04、I-21）。不要手工改此表（见 `docs/RUNBOOK.md` §2）。
 
 ### `staging_batch` — staging 批次登记（文件本体在 `data/staging/`）
 
@@ -126,7 +126,7 @@ CN_A 手工新增按 tushare `daily` 实际覆盖正向放行（沪 `6` / 深 `0
 | `error` | 失败原因 |
 | `created_at` | 创建时间 |
 
-复用按 `task_type/executor/symbols 集合` 隔离（批次级 `target_symbols_hash` 指纹，I-11）；含 `failed_symbols` 的单元不完整、禁止复用（重跑强制重抓）。VALIDATED 单元 kill 后重跑必须复用，不要手工删 staging。
+复用规则见 `docs/INVARIANTS.md` I-11；含 `failed_symbols` 的单元不完整、禁止复用（重跑强制重抓）。VALIDATED 单元 kill 后重跑必须复用，不要手工删 staging。
 
 ### `task` / `task_log` / `data_quality_issue` — 任务与质量
 

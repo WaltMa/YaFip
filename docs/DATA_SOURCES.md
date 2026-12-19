@@ -32,12 +32,12 @@ CN_A 日 K 覆盖事实：tushare `daily` 按 `trade_date` 返回全市场，实
 
 ## 4. 扩展一个新数据源（步骤）
 
-1. 实现 `DataSource`（`data/base.py` 契约，方法均带 `market`；`get_daily(market, date, symbols=None)`）；
-2. `data/registry.py` SOURCES 登记（数据源配置页可见；按能力设置 `requires_token` / `supports_api_url` / `supports_rpm`，本地库型源三者皆 False 即只显示「启用」）；
-3. `data/executors.py` 注册 `ExecutorSpec(name, task_type, source, markets, handler, params_schema, implemented)`（**1 executor = 1 task_type**）；
-4. `data/tasks/handlers.py` 装配 handler（按 source 绑定独立 Fetcher）；
-5. `server.py build_context` 接入源实例；`routes_datasource` 按名解析（`ctx.source` / `ctx.akshare_source`）；
-6. 复权策略走 `data/tasks/policy.py resolve_adj_policy`（CN_A→FACTOR，其余→NONE/1.0）；单位走 `market_units`。
+1. 实现 `DataSource`（`src/yafip/data/base.py` 契约，方法均带 `market`；`get_daily(market, date, symbols=None)`）；
+2. `src/yafip/data/registry.py` SOURCES 登记（数据源配置页可见；按能力设置 `requires_token` / `supports_api_url` / `supports_rpm`，本地库型源三者皆 False 即只显示「启用」）；
+3. `src/yafip/data/executors.py` 注册 `ExecutorSpec(name, task_type, source, markets, handler, params_schema, implemented)`（**1 executor = 1 task_type**）；
+4. `src/yafip/data/tasks/handlers.py` 装配 handler（按 source 绑定独立 Fetcher）；
+5. `src/yafip/server.py` 的 `build_context` 接入源实例；`routes_datasource` 按名解析（`ctx.source` / `ctx.akshare_source`）；
+6. 复权策略走 `src/yafip/data/tasks/policy.py` 的 `resolve_adj_policy`（CN_A→FACTOR，其余→NONE/1.0）；单位走 `market_units`。
 
 ## 5. 待接入清单（机制已就位）
 

@@ -15,21 +15,12 @@
 
 ## 1. 数据备份与恢复
 
-<<<<<<< HEAD
-**备份（推荐，在线安全）**：
-```bash
-uv run python -c "import sqlite3,datetime; s=sqlite3.connect('data/yafip.db'); d=sqlite3.connect('data/backup-'+datetime.date.today().strftime('%Y%m%d')+'.db'); s.backup(d); d.close(); s.close()"
-```
-或停服（`start_yafip.bat stop`）后直接拷贝 `yafip.db` 单文件（正常停止后 WAL 已合并）。
-**不要**在运行中只拷 `yafip.db` 不带 `-wal`——会丢最近提交。
-=======
 **备份（推荐，在线安全）**（以下命令均在项目根目录执行）：
 ```bash
 uv run python -c "import sqlite3,datetime; s=sqlite3.connect('data/yafip.db'); d=sqlite3.connect('data/backup-'+datetime.date.today().strftime('%Y%m%d')+'.db'); s.backup(d); d.close(); s.close()"
 ```
 或停服（`start_yafip.bat stop`）后直接拷贝 `data/yafip.db` 单文件（正常停止后 WAL 已合并）。
 **不要**在运行中只拷 `data/yafip.db` 不带 `-wal`——会丢最近提交。
->>>>>>> b449b1c (up bug)
 
 **恢复**：停服 → 用备份覆盖 `data/yafip.db` → 删除残留的 `yafip.db-wal`/`-shm` → 启动。
 
@@ -59,11 +50,7 @@ SELECT * FROM whitelist_member WHERE market='CN_A' AND symbol='510300.SH';
 - 日历有空洞 → 直接重跑增量，`_ensure_calendar` 只补缺失段（I-22），无需手工补日历。
 - 个别标的缺段 → 「任务提交」日 K 区间同步（range，显式 symbols，幂等覆盖、不动水位）；或质量页一键补缺。
 - 水位疑似虚高 → **不要手工改 sync_state**；用 range 重抓可疑窗口即可（range 不依赖水位）。
-<<<<<<< HEAD
-- 标的根本不在 instrument（如手工加的 ETF）→ 入口已拦截（I-23）；存量成员请移除，当前源不覆盖。
-=======
 - 标的根本不在 instrument（如旧库遗留的 ETF）→ 手工入口已拦截（I-23），当前源不覆盖；存量成员请人工移除（记审计）。
->>>>>>> b449b1c (up bug)
 
 ## 3. tushare 限频惩罚（被压到 1 次/小时）
 
@@ -80,22 +67,14 @@ SELECT * FROM whitelist_member WHERE market='CN_A' AND symbol='510300.SH';
 **处置**：
 1. tushare 官网**重置 token**（旧 token 立即作废）；
 2. 「数据源配置」页重录新 token → 测试连接；
-<<<<<<< HEAD
-3. 核对 `api_url`：留空即官方 https（I-20）；自定义必须 https；
-=======
 3. 核对 `api_url`：留空即官方 `https://api.tushare.pro/dataapi`（I-20，缺 `/dataapi` 会被客户端拼成 `/daily` 返回空数据）；自定义须 https 或本机 http 调试地址，不接受远程明文 http；
->>>>>>> b449b1c (up bug)
 4. 审计页查 `datasource.save` 历史，确认有无异常改动。
 预防：token 只存本地 SQLite，不出现在日志/`/api/config`（I-08）；客户端无条件 https、设置失败即 Fatal（I-20）。
 
 ## 5. 旧库版本守卫（启动报错 user_version<10）
 
 **症状**：启动直接报错，提示归档。
-<<<<<<< HEAD
-**处置**：停服 → 把 `yafip.db`（**含 `-wal`/`-shm`**）移入 `data/archive/` → 重启自动建全新库 → 页面重录 token → 重新同步。**不要尝试迁移旧库**（I-07，设计如此）。
-=======
 **处置**：停服 → 把 `data/yafip.db`（**含 `-wal`/`-shm`**）移入 `data/archive/` → 重启自动建全新库 → 页面重录 token → 重新同步。**不要尝试迁移旧库**（I-07，设计如此）。
->>>>>>> b449b1c (up bug)
 
 ## 6. 任务异常速查
 
@@ -107,12 +86,9 @@ SELECT * FROM whitelist_member WHERE market='CN_A' AND symbol='510300.SH';
 | RUNNING 长时间不动 | 限频等待（单次 ≤180s）或 CPU 节流属正常 | 先看任务日志进度；确卡死再页面 kill → 重跑自动复用 staging |
 | KILLED / FAILED 后重跑 | 断点续传 | 直接重跑；**不要手工删 staging**（validated 复用靠它） |
 | 港美股任务 failed_symbols 有清单 | 单标的接口失败不阻断整日 | 清单内标的用 range 补抓；水位照常推进属设计 |
-<<<<<<< HEAD
-=======
 | 提交任务报 400「参数 start 必须是 YYYY-MM-DD（补零）」 | 日期口径校验（ensure_iso_date；`2024-1-2`、`20240102` 均不合法） | 改成补零的 `2024-01-02` 再提交；数据查询页的 start/end 同样要求 |
 | 手工新增标的报「当前 A 股抓取仅覆盖股票…ETF/基金/REITs/指数暂不支持」 | 白名单覆盖门禁（I-23），不是 bug | 当前 tushare `daily` 不覆盖这类代码；需先接入对应数据源，勿绕过入口 |
 | 浏览器访问页面报 403「非法 Host 头」或「跨站写请求被拒绝（Origin 校验失败）」 | Host/Origin 防护（I-20）——用非 `127.0.0.1`/`localhost` 域名访问，或从第三方页面发请求 | 改用 `http://127.0.0.1:8203`；服务只绑回环，局域网/容器外访问需自行评估，不属项目支持范围 |
->>>>>>> b449b1c (up bug)
 
 ## 7. staging 残留 / manifest 损坏
 
@@ -130,9 +106,6 @@ SELECT * FROM whitelist_member WHERE market='CN_A' AND symbol='510300.SH';
 **处置**：等几分钟重跑（断点续传）；**不要切东财(EM)接口**（IP 限流 5 分钟起、反复触发 40 分钟+）。
 **预防**：akshare 每日每标的重拉全量历史，请求量=天数×标的数——长窗口请拆小段区间分次跑。
 
-<<<<<<< HEAD
-## 9. 启动 / 停止 / 端口
-=======
 ## 9. 数据停更 / 水位落后于今天
 
 **症状**：`MAX(trade_date)` 停在几天前，页面数据不新。
@@ -143,7 +116,6 @@ SELECT cal_date, is_open FROM trade_calendar WHERE market='CN_A' AND cal_date > 
 **处置**：收盘后到「任务提交」跑一次 `bars.incremental`（CN_A）。未收盘时增量截止到市场本地昨日（I-21），想要当天数据须收盘后重跑；起点由水位自动推导，无需手工填。`stop --force` 中断的任务重跑可复用 staging（§6）。
 
 ## 10. 启动 / 停止 / 端口
->>>>>>> b449b1c (up bug)
 
 - 启动失败：依次看 `logs/yafip.log`、`yafip.console.log`、`start_yafip.log`。
 - 端口占用：`YAFIP_PORT` 环境变量或「系统设置」改端口。

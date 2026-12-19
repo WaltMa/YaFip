@@ -11,7 +11,7 @@
 ## 2. 命令
 
 - 依赖安装：`uv sync`。**pyproject.toml 变更后必须 `uv lock`**（uv.lock 是唯一真相；`uv sync --frozen` 必须可复现）。
-- 测试：`uv run pytest`；前端冒烟 `node tests/frontend_smoke.js`；真实接口冒烟 `YAFIP_TUSHARE_TOKEN=xxx uv run pytest -m slow`（无 token 自动 skip）。
+- 测试：`uv run pytest`；前端冒烟 `node tests/frontend_smoke.js`；真实接口冒烟 `YAFIP_TUSHARE_TOKEN=xxx uv run pytest -m slow`（无 token 自动 skip）；测试夹具与加测写法见 `docs/TESTING.md`。
 - 运行：`start_yafip.bat start` / `./start_yafip.sh start`（start/stop/restart；`-b` 后台；`--force` 强停；`--no-browser`）。
   - 或 `uv run python -m yafip.server`；启停工具 `python -m yafip.cli start|stop|restart`。
 - 默认端口 8203（`YAFIP_PORT` / 界面「系统设置」可改），页面 `http://127.0.0.1:8203`。
@@ -49,24 +49,36 @@ src/yafip/
     migrations.py      # 最小版本化迁移脚手架
 web/                   # 零构建 UMD 前端（app.js + pages/*.js + vendor/）
 tests/                 # pytest + frontend_smoke.js
-docs/                  # 本文档 + ARCHITECTURE + INVARIANTS + DATA_DICTIONARY + DATA_SOURCES
+docs/                  # 本文档 + ARCHITECTURE + INVARIANTS + DATA_DICTIONARY + DATA_SOURCES + RUNBOOK
 data/                  # 运行时 DB/日志/staging（gitignore 根级锚定 /data/ /logs/，勿改动）
 ```
 
 ## 4. 核心约定（改代码前必读）
 
-- 日期 `YYYY-MM-DD`；时间戳用 `core/db.now_iso()`；**日志/message/UI 一律中文**。
-- 统一主键 `(market, symbol)`；`market ∈ {CN_A, HK, US}`；symbol 规范化只发生在 executor 边界（`data/market.py`）；`ts_code` 是源侧字段，不是主键。
-- **入库铁律**：行情/元数据必须走 `staging → validate → commit` 三段式（`data/staging.py`）；禁止直接 INSERT/UPDATE 行情表。白名单/任务/审计等非行情表可直写。**例外见 I-24**：派生表 `derived_bar`/`derived_state` 不属 I-01 的原始行情表，只由 `derived.rebuild` 人工任务全量重建写入，且复用 `staging.commit_lock()` 单写队列；禁止写回原始层，指标一律实时算不物化。
-- 任务模型：`task_type × executor`；executor 在 `data/executors.py` 注册（**一个 executor 只绑 1 个 task_type**）；handler 名 = `tasks.*`（tushare）/ `tasks_ak.*`（akshare），在 `data/tasks/handlers.py` 装配；提交经 `DataService.submit`（校验不符 400，不进队列）。**辅助任务例外**：`quality.scan` / `derived.rebuild` 不经注册中心，由 `DataService.create_*` 直连 `TaskCenter.submit`，handler 名为 `data.*`（避免出现在「任务提交」表单），仍为 `source="manual"` 人工触发（I-09）。
+- **事实源优先级**：代码与 `src/yafip/core/schema.sql` > `docs/INVARIANTS.md` > 其它文档（`docs/*`、`README.md`）；文档与代码冲突以代码为准并同步修文档；文档不得留 git 冲突标记（`tests/test_docs.py` 在 pytest 中守卫）。
+- 日期 `YYYY-MM-DD`；时间戳用 `src/yafip/core/db.py` 的 `now_iso()`；**日志/message/UI 一律中文**。
+- 统一主键 `(market, symbol)`；`market ∈ {CN_A, HK, US}`；symbol 规范化只发生在 executor 边界（`src/yafip/data/market.py`）；`ts_code` 是源侧字段，不是主键。
+- **入库铁律**：行情/元数据必须走 `staging → validate → commit` 三段式（`src/yafip/data/staging.py`）；禁止直接 INSERT/UPDATE 行情表。白名单/任务/审计等非行情表可直写。**例外见 I-24**：派生表只由 `derived.rebuild` 人工任务重建，写边界与单写队列以 I-24 为准。
+- 任务模型：`task_type × executor`；executor 在 `src/yafip/data/executors.py` 注册（**一个 executor 只绑 1 个 task_type**）；handler 名 = `tasks.*`（tushare）/ `tasks_ak.*`（akshare），在 `src/yafip/data/tasks/handlers.py` 装配；提交经 `DataService.submit`（校验不符 400，不进队列）。**辅助任务例外**：`quality.scan` / `derived.rebuild` 不经注册中心，由 `DataService.create_*` 直连 `TaskCenter.submit`，handler 名为 `data.*`（避免出现在「任务提交」表单），仍为 `source="manual"` 人工触发（I-09）。
 - 增量水位 `sync_state(market, dataset, scope='WHITELIST')`：整次成功才推进；`bars.range/full/repair` 永不推进；水位与白名单内容解耦。
 - 复用/保留语义见 `docs/INVARIANTS.md` I-01~I-04（VALIDATED 状态必须被使用、复用按 task_type/executor/symbols 隔离、incremental 保留到水位覆盖）。
-- 交易日历按缺失窗口补齐、水位推进前做密度守卫，见 I-22：`tushare` 10 年分段逐段落库，`fetcher._ensure_calendar` 只拉空洞；跨年清单密度 <150 交易日/年时不推进水位并写任务 message。
-- CN_A 手工新增白名单按 daily 实际覆盖正向放行（沪 6 / 深 00,30 / 全部 BJ），其余 ETF/基金/REITs/指数入口拒绝，见 I-23；`infer_asset_type` 只做 `instrument.asset_type` 标注，不作门禁依据。
-- 错误：业务异常带 `code` + `http_status`，挂到 `api/responses.install_error_handlers`（错误码见 ARCHITECTURE §错误码）。
-- 配置：新键进 `config.DEFAULTS` + `VALIDATORS`；`datasource.*` 只经「数据源配置」页读写（/api/config 过滤、拒绝 set_many）。
-- 迁移：`migrations.py` 最小脚手架（按 user_version 推进，当前 `user_version=11`，v11 为空操作占位）；schema 变更=新迁移；旧库（`user_version < 10`）由 `init_schema` 版本守卫**直接报错并提示归档**，不迁移；v10 库启动时原地建新表并升到 11。
+- 交易日历缺窗补拉与水位密度守卫：见 `docs/INVARIANTS.md` I-22。
+- CN_A 手工新增白名单门禁：见 `docs/INVARIANTS.md` I-23（`infer_asset_type` 只做 `instrument.asset_type` 标注，不作门禁依据）。
+- 错误：业务异常带 `code` + `http_status`，挂到 `src/yafip/api/responses.py` 的 `install_error_handlers`（错误码见 ARCHITECTURE §错误码）。
+- 配置：新键进 `src/yafip/config.py` 的 `DEFAULTS` + `VALIDATORS`；`datasource.*` 只经「数据源配置」页读写（/api/config 过滤、拒绝 set_many）。
+- 迁移：`src/yafip/data/migrations.py` 最小脚手架（按 user_version 推进，当前 `user_version=11`，v11 为空操作占位）；schema 变更=新迁移；旧库（`user_version < 10`）由 `init_schema` 版本守卫**直接报错并提示归档**，不迁移；v10 库启动时原地建新表并升到 11。
 - 前端：零构建 UMD（React 18 + antd 5 + htm），页面注册到 `Y.pages`，路由在 `web/app.js` ROUTES；接口经 `Y.api`。
+
+**改动同步映射（改代码时对照）**
+
+| 改动 | 必须同步 |
+|---|---|
+| 表结构 / `src/yafip/core/schema.sql` | `src/yafip/data/migrations.py` + `bootstrap.py` 版本守卫 + `user_version`（当前 11）+ `docs/DATA_DICTIONARY.md` §2/§3 + `docs/ARCHITECTURE.md` §2 |
+| 配置键 `DEFAULTS` | `VALIDATORS` + `docs/ARCHITECTURE.md` §9 配置键清单 |
+| executor / task_type / 新数据源 | `src/yafip/data/executors.py` + `src/yafip/data/tasks/handlers.py` + `src/yafip/data/registry.py` + `docs/DATA_SOURCES.md` §4 + `docs/ARCHITECTURE.md` §4 |
+| 任务状态机 / 水位 / 派生层语义 | 对应 `docs/INVARIANTS.md` 条目（唯一规范源）；其它文档只留一句摘要 + 链接 |
+| 新增红线 | 在 `docs/INVARIANTS.md` 加行，并写可执行的「检查方式」（测试名或 grep 命令） |
+| 新 API 路由 / 错误码 | `docs/ARCHITECTURE.md` §8 错误码表 |
 
 ## 5. DO NOT 清单
 
@@ -75,7 +87,7 @@ data/                  # 运行时 DB/日志/staging（gitignore 根级锚定 /d
 - 不把 `task.business/action` 加回来；不加回 `ts_codes / enabled / included` 等已下线兼容字段。
 - 不把 `.gitignore` 的 `/data/` `/logs/` 改回无锚定（`data/` 会吞掉 `src/yafip/data/`）。
 - 不重建 `fetch_progress`（已删除；覆盖事实源 = bar 表 + staging + sync_state）。
-- 不改 `core/schema.sql` 之外的表结构却不写迁移；不在 handler 里绕过 executor 注册中心。
+- 不改 `src/yafip/core/schema.sql` 之外的表结构却不写迁移；不在 handler 里绕过 executor 注册中心。
 - 不在 staging 校验通过后漏掉 `mark VALIDATED`（否则重跑会重复请求数据源）。
 - 不新增例行/定时任务；任务一律 `source="manual"` 人工触发。
 - 不把 token 写日志 / 环境变量 / /api/config 响应。
@@ -85,7 +97,7 @@ data/                  # 运行时 DB/日志/staging（gitignore 根级锚定 /d
 - 中文沟通；结论先行（完成情况 / 剩余问题 / 下一步）。
 - **技术问题直接修**（含文档矛盾）；仅个人偏好/口味类选择先向用户确认。
 - 大块交付后用户可能「自己先看看」——此时停止推进，简短收尾。
-- 功能（独立完整功能，小功能可豁免）开发必须走 SDD：`.comate/specs/{name}/doc.md → tasks.md → 逐任务执行 → summary.md`；每任务后跑 pytest，不许堆积未验证改动。该规则为开发协作约定，`.comate/specs/` 目前不纳入 git 版本管理。
+- 功能（独立完整功能，小功能可豁免）开发必须走 SDD：`.comate/specs/{name}/doc.md → tasks.md → 逐任务执行 → summary.md`；每任务后跑 pytest，不许堆积未验证改动。该规则为开发协作约定，`.comate/specs/` 目前不纳入 git 版本管理（目录可能为空/缺失）；docs 不引用该目录，缺 spec 时以 `docs/INVARIANTS.md` 与代码为准。
 - 交付前自查：pytest 全绿 + frontend_smoke 通过；CI 也在 PR 到 main 时执行同一组检查（且只接受从 dev 分支发起）。**版本管理由用户维护**：仓库中已有的 `.git/` 与 `.github/workflows/` 是用户设施；agent 不主动执行 git 写操作（commit/push/分支/reset 等），只读查询（status/diff/log）允许。
 
 ## 7. 文档索引
@@ -96,3 +108,4 @@ data/                  # 运行时 DB/日志/staging（gitignore 根级锚定 /d
 - `docs/DATA_DICTIONARY.md` — 数据字典（字段口径、枚举、派生层指纹）
 - `docs/DATA_SOURCES.md` — 数据源接口摸底与扩展指南（新增数据源先读它）
 - `docs/RUNBOOK.md` — 排障手册（症状→诊断→处置；备份/恢复、限频惩罚、staging 异常）
+- `docs/TESTING.md` — 测试与验证指南（命令、夹具、加测写法、文档守卫）
