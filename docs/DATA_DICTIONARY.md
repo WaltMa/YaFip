@@ -18,7 +18,7 @@
 
 **复权**（`resolve_adj_policy`）：CN_A → `FACTOR`（tushare `adj_factor`，查询时 CTE 计算前/后复权）；HK/US → `NONE` + 占位因子 `1.0`（源不提供复权）。`adj_factor > 0` 是硬约束（I-17）。
 
-**资产类型**（`src/yafip/data/market.py` 的 `infer_asset_type`，仅 **executor 边界**推断，用于 `instrument.asset_type` 标注，**不作白名单门禁**，见 I-23）：CN_A 的 SH `000/880/888/899/999` → `INDEX`，SH `51/56/58`、SZ `15/16` → `ETF`，SH `6`、SZ `00/30`、全部 BJ → `STOCK`；HK/US 一律 `STOCK`。DDL 注释列 `STOCK/ETF/INDEX/VIX`，VIX 尚未接入；实际取值以库内查询为准。该函数对 501/508/526/180 等基金/REITs 段有漏判，故白名单门禁走正向覆盖规则而非它。
+**资产类型**（`src/yafip/data/market.py` 的 `infer_asset_type`，仅 **executor 边界**推断，用于 `instrument.asset_type` 标注，**不作白名单门禁**，见 I-23）：CN_A 的 SH `000/880/888/899/999` 与 SZ `399` → `INDEX`，SH `51/56/58`、SZ `15/16` → `ETF`，其余 → `STOCK`（含 SH `6`、SZ `00/30`、全部 BJ 及未命中上述规则的代码）；HK/US 一律 `STOCK`。DDL 注释列 `STOCK/ETF/INDEX/VIX`，VIX 尚未接入；实际取值以库内查询为准。该函数对 501/508/526/180 等基金/REITs 段有漏判，故白名单门禁走正向覆盖规则而非它。
 
 **来源**：`source` 字段在各表中的取值不同——行情/元数据为数据源名（`tushare` / `akshare`），任务为 `manual` / `system`，白名单为 `rule` / `manual`。不要混用。
 
@@ -110,7 +110,7 @@ CN_A 手工新增门禁见 `docs/INVARIANTS.md` I-23。
 | `last_success_at` | 最近一次成功推进时间 |
 | `status` | 最近同步状态；当前库为 `ok` |
 
-**水位与白名单内容解耦**（脱钩、`range/full/repair` 不推进、空窗口 no-op 等语义见 I-04、I-21）。不要手工改此表（见 `docs/RUNBOOK.md` §2）。
+**水位与白名单内容解耦**（脱钩、`bars.range` 任务及 fetcher 内部 `full/repair` mode 不推进、空窗口 no-op 等语义见 I-04、I-21；`full/repair` 当前未暴露为 task_type）。不要手工改此表（见 `docs/RUNBOOK.md` §2）。
 
 ### `staging_batch` — staging 批次登记（文件本体在 `data/staging/`）
 
@@ -134,12 +134,12 @@ CN_A 手工新增门禁见 `docs/INVARIANTS.md` I-23。
 |---|---|
 | `task.id` | 主键（文本 ID） |
 | `task.task_type` | `meta.sync_all` / `meta.sync_symbols` / `whitelist.update` / `bars.incremental` / `bars.range`（+ 辅助任务 `quality.scan` / `derived.rebuild`） |
-| `task.executor` | 注册名，如 `tushare.bars.incremental`；1 executor 只绑 1 task_type（I-05）。辅助任务不经注册表，用 `local.quality.scan` / `local.derived.rebuild` |
+| `task.executor` | 常规任务为注册名，如 `tushare.bars.incremental`；1 executor 只绑 1 task_type（I-05）。辅助任务不经注册表，落库标识分别为 `tushare.quality.scan`（`quality.scan`）/ `local.derived.rebuild`（`derived.rebuild`） |
 | `task.market` | `CN_A` / `HK` / `US` / NULL（跨市场） |
 | `task.source` | `manual` / `system`；无例行调度，一律人工触发（I-09） |
 | `task.lock_key` | `(task_type, market)` 派生，同键互斥 |
 | `task.params` | 参数 JSON（提交时已注入 market/executor） |
-| `task.handler` | handler 名（`tasks.*` / `tasks_ak.*`），提交时校验与 executor 匹配 |
+| `task.handler` | 常规提交为 `tasks.*` / `tasks_ak.*`，提交时校验与 executor 匹配；辅助任务为 `data.quality` / `data.derived_rebuild`，直连提交；历史兼容 handler `data.fetch` / `data.whitelist` 仅用于旧任务重试，不用于新提交 |
 | `task.status` | 状态机：`PENDING` → `RUNNING` → `SUCCESS` / `FAILED` / `KILLED`；停止中 `STOPPING`。终态集合 `{SUCCESS,FAILED,KILLED}` |
 | `task.progress` | 进度 0~100 |
 | `task.stage` | 阶段描述（中文） |
@@ -184,9 +184,13 @@ CN_A 手工新增门禁见 `docs/INVARIANTS.md` I-23。
 |---|---|
 | `market`, `symbol`, `period` | 复合主键（WITHOUT ROWID） |
 | `built_through` | 一期等于 `last_date`；预留给未来增量模式 |
-| `raw_fingerprint` | 原始层指纹：`bars 行数 : 最大 bar 日期 : open/high/low/close/pre_close/vol/amount 七列整数化求和 : 单位列（currency/vol_unit/amount_unit 去重值） : 因子行数 : 最大因子日期 : 因子整数化求和`。`pre_close` 参与派生 pre_close/change/pct_chg 计算，单位列会被复制进派生行，因此一并纳入；整数化 `CAST(x*100 AS INTEGER)` 后用 Python 大整数求和，重建与过期检测复用同一函数 |
+| `raw_fingerprint` | 原始层指纹；完整组成与整数化规则见下文 |
 | `anchor_factor` / `config_version` / `data_version` | 锚点、内置公式版本、`hash(raw_fingerprint + anchor_factor + config_version)` |
 | `row_count` / `status` / `last_built_at` / `error` | 行数、状态（一期成功写 `success`）、构建时间、错误；`building`/`failed` 为增量模式预留 |
+
+**指纹组成**：`bars 行数 : 最大 bar 日期 : 七列行情整数化求和 : 单位列去重值 : 有效因子行数 : 最大有效因子日期 : 因子整数化求和`。七列行情为 `open/high/low/close/pre_close/vol/amount`；`pre_close` 参与派生 `pre_close/change/pct_chg` 计算，单位列会被复制进派生行，因此一并纳入。单位列取 `currency/vol_unit/amount_unit` 每列去重后的非空值，不做数值缩放；只有 `adj_factor > 0` 的有效因子参与因子行数、日期和求和。
+
+**整数化规则**：每个数值列分别计算 `Σ int(value × scale)`，NULL/NaN 跳过，`int()` 向零截断，再用 Python 大整数求和。价格五列（`open/high/low/close/pre_close`）的 `scale=100`，`vol/amount` 的 `scale=1`，`adj_factor` 的 `scale=1000000`；重建与过期检测复用同一函数。
 
 **过期（stale）**：当前原始层指纹 ≠ `derived_state.raw_fingerprint` 即派生数据落后于原始层；`/api/derived/state` 与 `/api/derived/kline` 返回该标记，一期不自动重建。
 

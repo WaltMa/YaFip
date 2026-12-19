@@ -92,4 +92,4 @@ uv run python -m yafip.cli stop
 
 提交代码时单测行覆盖率**强烈建议 ≥80%**（非强制）。测量：`uv run --with pytest-cov pytest --cov=yafip --cov-report=term-missing`。
 
-文档索引：`AGENTS.md`（AI 协作）· `docs/ARCHITECTURE.md`（架构）· `docs/INVARIANTS.md`（红线）· `docs/DATA_DICTIONARY.md`（字段口径）· `docs/DATA_SOURCES.md`（数据源）· `docs/RUNBOOK.md`（排障/备份）。
+文档索引：`AGENTS.md`（AI 协作）· `docs/ARCHITECTURE.md`（架构）· `docs/INVARIANTS.md`（红线）· `docs/DATA_DICTIONARY.md`（字段口径）· `docs/DATA_SOURCES.md`（数据源）· `docs/RUNBOOK.md`（排障/备份）· `docs/TESTING.md`（测试与文档守卫）。

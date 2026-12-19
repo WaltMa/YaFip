@@ -20,9 +20,9 @@
 uv run python -c "import sqlite3,datetime; s=sqlite3.connect('data/yafip.db'); d=sqlite3.connect('data/backup-'+datetime.date.today().strftime('%Y%m%d')+'.db'); s.backup(d); d.close(); s.close()"
 ```
 或停服（`start_yafip.bat stop`）后直接拷贝 `data/yafip.db` 单文件（正常停止后 WAL 已合并）。
-**不要**在运行中只拷 `data/yafip.db` 不带 `-wal`——会丢最近提交。
+**不要**在运行中只拷 `data/yafip.db` 不带 `data/yafip.db-wal`——会丢最近提交。
 
-**恢复**：停服 → 用备份覆盖 `data/yafip.db` → 删除残留的 `yafip.db-wal`/`-shm` → 启动。
+**恢复**：停服 → 用备份覆盖 `data/yafip.db` → 删除残留的 `data/yafip.db-wal`/`data/yafip.db-shm` → 启动。
 
 **节奏建议**：每次大批量回填/修复前备一份；日常每周一次。备份含 token，勿入 git/网盘公开目录。
 
@@ -69,7 +69,7 @@ SELECT * FROM whitelist_member WHERE market='CN_A' AND symbol='510300.SH';
 2. 「数据源配置」页重录新 token → 测试连接；
 3. 核对 `api_url`：留空即官方 `https://api.tushare.pro/dataapi`（I-20，缺 `/dataapi` 会被客户端拼成 `/daily` 返回空数据）；自定义须 https 或本机 http 调试地址，不接受远程明文 http；
 4. 审计页查 `datasource.save` 历史，确认有无异常改动。
-预防：token 只存本地 SQLite，不出现在日志/`/api/config`（I-08）；客户端无条件 https、设置失败即 Fatal（I-20）。
+预防：token 只存本地 SQLite，不出现在日志/`/api/config`（I-08）；客户端显式设置请求地址，默认 HTTPS，自定义仅允许 HTTPS 或本机 HTTP，设置失败即 Fatal（I-20）。
 
 ## 5. 旧库版本守卫（启动报错 user_version<10）
 
@@ -113,7 +113,7 @@ SELECT * FROM whitelist_member WHERE market='CN_A' AND symbol='510300.SH';
 ```sql
 SELECT cal_date, is_open FROM trade_calendar WHERE market='CN_A' AND cal_date > '2026-12-04' ORDER BY cal_date;
 ```
-**处置**：收盘后到「任务提交」跑一次 `bars.incremental`（CN_A）。未收盘时增量截止到市场本地昨日（I-21），想要当天数据须收盘后重跑；起点由水位自动推导，无需手工填。`stop --force` 中断的任务重跑可复用 staging（§6）。
+**处置**：收盘后到「任务提交」跑一次 `bars.incremental`（CN_A）。未收盘时增量最终收敛到最近一个已收盘的开市日（I-21），想要当天数据须收盘后重跑；起点由水位自动推导，无需手工填。`stop --force` 中断的任务重跑可复用 staging（§6）。
 
 ## 10. 启动 / 停止 / 端口
 

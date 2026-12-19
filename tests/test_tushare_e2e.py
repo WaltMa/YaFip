@@ -1,7 +1,7 @@
 """tushare A 股端到端冒烟。
 
 - 需真实 token：环境变量 `YAFIP_TUSHARE_TOKEN`（仅测试用；产品路径从「数据源配置」页读取）；
-- 无 token / 断网时自动 skip，不影响常规 CI；
+- 无 token 时自动 skip；断网/接口错误会真实 FAIL（slow 用例默认不进常规 CI）；
 - 只做小日期区间，避免触发限频惩罚窗口。
 """
 from __future__ import annotations

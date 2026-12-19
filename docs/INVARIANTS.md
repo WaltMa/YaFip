@@ -7,7 +7,7 @@
 | I-01 | 入库必须过 staging 三段式（staging → validate → commit）；禁止直接 INSERT/UPDATE 行情表 | `grep -rn -e "INSERT INTO bar_daily" -e "INSERT INTO bar_adj_factor" -e "INSERT INTO instrument" src/yafip --include=*.py` 应只命中 repository.py 的 upsert_*（仅被 staging.commit 调用） |
 | I-02 | `(market, symbol)` 复合主键；`ts_code` 只是源侧字段 | schema.sql 各业务表主键；repository 查询均带 market |
 | I-03 | 白名单只进不出：无 `included`/`enabled`/整表替换；删除仅 Web 人工 + audit | schema.sql whitelist_member 无 included；whitelist.py 无 DELETE 全表/`included=0` 写入 |
-| I-04 | 水位与白名单内容解耦；`bars.range/full/repair` 永不推进 `sync_state` | fetcher：`set_sync_state` 仅在 `mode=="incremental"` 分支出现 |
+| I-04 | 水位与白名单内容解耦；`bars.range` 任务及 fetcher 内部 `full/repair` mode 永不推进 `sync_state`；`full/repair` 当前未暴露为 task_type | fetcher：`set_sync_state` 仅在 `mode=="incremental"` 分支出现 |
 | I-05 | 一个 executor 只绑 1 个 task_type；提交校验不符直接 400 不进队列 | executors.py ExecutorRegistry.validate_submission；test_executors.py |
 | I-06 | `.gitignore` 的 `/data/`、`/logs/` 必须根级锚定（禁止无前导斜杠） | `git check-ignore -v src/yafip/data/fetcher.py` 应返回空；root `data/` 仍被忽略 |
 | I-07 | 旧库（`user_version<10`）直接报错并提示归档，不迁移 | db.init_schema 版本守卫；test_migrations.py 的 SchemaVersionError 用例 |

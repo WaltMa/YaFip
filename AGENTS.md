@@ -11,7 +11,7 @@
 ## 2. 命令
 
 - 依赖安装：`uv sync`。**pyproject.toml 变更后必须 `uv lock`**（uv.lock 是唯一真相；`uv sync --frozen` 必须可复现）。
-- 测试：`uv run pytest`；前端冒烟 `node tests/frontend_smoke.js`；真实接口冒烟 `YAFIP_TUSHARE_TOKEN=xxx uv run pytest -m slow`（无 token 自动 skip）；测试夹具与加测写法见 `docs/TESTING.md`。
+- 测试：`uv run pytest`；前端冒烟 `node tests/frontend_smoke.js`；真实接口冒烟 `YAFIP_TUSHARE_TOKEN=xxx uv run pytest -m slow`（tushare 无 token 自动 skip；akshare 已安装时执行真实网络请求，网络/接口错误会 FAIL）；测试夹具与加测写法见 `docs/TESTING.md`。
 - 运行：`start_yafip.bat start` / `./start_yafip.sh start`（start/stop/restart；`-b` 后台；`--force` 强停；`--no-browser`）。
   - 或 `uv run python -m yafip.server`；启停工具 `python -m yafip.cli start|stop|restart`。
 - 默认端口 8203（`YAFIP_PORT` / 界面「系统设置」可改），页面 `http://127.0.0.1:8203`。
@@ -49,18 +49,19 @@ src/yafip/
     migrations.py      # 最小版本化迁移脚手架
 web/                   # 零构建 UMD 前端（app.js + pages/*.js + vendor/）
 tests/                 # pytest + frontend_smoke.js
-docs/                  # 本文档 + ARCHITECTURE + INVARIANTS + DATA_DICTIONARY + DATA_SOURCES + RUNBOOK
+docs/                  # 本文档 + ARCHITECTURE + INVARIANTS + DATA_DICTIONARY + DATA_SOURCES + RUNBOOK + TESTING
 data/                  # 运行时 DB/日志/staging（gitignore 根级锚定 /data/ /logs/，勿改动）
 ```
 
 ## 4. 核心约定（改代码前必读）
 
-- **事实源优先级**：代码与 `src/yafip/core/schema.sql` > `docs/INVARIANTS.md` > 其它文档（`docs/*`、`README.md`）；文档与代码冲突以代码为准并同步修文档；文档不得留 git 冲突标记（`tests/test_docs.py` 在 pytest 中守卫）。
+- **事实源分两层**：当前实现事实以代码与 `src/yafip/core/schema.sql` 为准；设计约束以 `docs/INVARIANTS.md` 为唯一规范源；其它文档（除 INVARIANTS 外的 `docs/*` 与 `README.md`）只做摘要，冲突时同步修正。
+- **实现违反红线时按缺陷排查**，不得仅为匹配现有代码而降低红线；确需调整约束，必须显式修订对应 INVARIANTS 条目及检查方式。文档不得留 git 冲突标记（`tests/test_docs.py` 在 pytest 中守卫）。
 - 日期 `YYYY-MM-DD`；时间戳用 `src/yafip/core/db.py` 的 `now_iso()`；**日志/message/UI 一律中文**。
 - 统一主键 `(market, symbol)`；`market ∈ {CN_A, HK, US}`；symbol 规范化只发生在 executor 边界（`src/yafip/data/market.py`）；`ts_code` 是源侧字段，不是主键。
 - **入库铁律**：行情/元数据必须走 `staging → validate → commit` 三段式（`src/yafip/data/staging.py`）；禁止直接 INSERT/UPDATE 行情表。白名单/任务/审计等非行情表可直写。**例外见 I-24**：派生表只由 `derived.rebuild` 人工任务重建，写边界与单写队列以 I-24 为准。
 - 任务模型：`task_type × executor`；executor 在 `src/yafip/data/executors.py` 注册（**一个 executor 只绑 1 个 task_type**）；handler 名 = `tasks.*`（tushare）/ `tasks_ak.*`（akshare），在 `src/yafip/data/tasks/handlers.py` 装配；提交经 `DataService.submit`（校验不符 400，不进队列）。**辅助任务例外**：`quality.scan` / `derived.rebuild` 不经注册中心，由 `DataService.create_*` 直连 `TaskCenter.submit`，handler 名为 `data.*`（避免出现在「任务提交」表单），仍为 `source="manual"` 人工触发（I-09）。
-- 增量水位 `sync_state(market, dataset, scope='WHITELIST')`：整次成功才推进；`bars.range/full/repair` 永不推进；水位与白名单内容解耦。
+- 增量水位 `sync_state(market, dataset, scope='WHITELIST')`：整次成功才推进；`bars.range` 任务及 fetcher 内部 `full/repair` mode 永不推进（`full/repair` 当前未暴露为 task_type）；水位与白名单内容解耦。
 - 复用/保留语义见 `docs/INVARIANTS.md` I-01~I-04（VALIDATED 状态必须被使用、复用按 task_type/executor/symbols 隔离、incremental 保留到水位覆盖）。
 - 交易日历缺窗补拉与水位密度守卫：见 `docs/INVARIANTS.md` I-22。
 - CN_A 手工新增白名单门禁：见 `docs/INVARIANTS.md` I-23（`infer_asset_type` 只做 `instrument.asset_type` 标注，不作门禁依据）。
