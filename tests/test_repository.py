@@ -98,7 +98,6 @@ def test_calendar_is_per_market(tmp_path):
         assert repo.open_dates(MARKET_CN_A, "2025-01-01", "2025-01-31") == ["2025-01-02", "2025-01-03"]
         assert repo.open_dates(MARKET_HK, "2025-01-01", "2025-01-31") == ["2025-01-02"]
         assert repo.latest_open_date(MARKET_CN_A, "2025-01-31") == "2025-01-03"
-        assert repo.is_open(MARKET_HK, "2025-01-02") == 1
     finally:
         db.close_all()
 

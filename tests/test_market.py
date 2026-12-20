@@ -111,3 +111,18 @@ def test_infer_asset_type_hk_us_default_stock():
     assert infer_asset_type(MARKET_US, "AAPL") == "STOCK"
     assert infer_asset_type(MARKET_US, "QQQ") == "STOCK"  # ETF 待源提供类型
     assert infer_asset_type(MARKET_US, "^VIX") == "STOCK"
+
+
+def test_validate_us_rejects_cross_market_suffix():
+    """US 正则过宽会放行 600519.SH / 00700.HK（串市场代码入白名单后永远同步失败），
+    validate_symbol 必须显式拒绝；含点的合法 ticker（BRK.B）不受影响。"""
+    import pytest as _pytest
+
+    from yafip.data.market import MARKET_US, MarketError, validate_symbol
+
+    with _pytest.raises(MarketError):
+        validate_symbol(MARKET_US, "600519.SH")
+    with _pytest.raises(MarketError):
+        validate_symbol(MARKET_US, "00700.HK")
+    assert validate_symbol(MARKET_US, "BRK.B") == "BRK.B"
+    assert validate_symbol(MARKET_US, "^VIX") == "^VIX"

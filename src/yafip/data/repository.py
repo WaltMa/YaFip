@@ -343,13 +343,6 @@ class Repository:
             (require_market(market), on_or_before),
         )
 
-    def is_open(self, market: str, day: str) -> int | None:
-        value = self.db.scalar(
-            "SELECT is_open FROM trade_calendar WHERE market=? AND cal_date=?",
-            (require_market(market), day),
-        )
-        return int(value) if value is not None else None
-
     # ======================================================================
     # 行情写入（bar_daily / bar_adj_factor）
     # ======================================================================
@@ -497,20 +490,18 @@ class Repository:
             return int(self.db.scalar("SELECT COUNT(*) FROM bar_daily WHERE market=?", (market,), 0))
         return int(self.db.scalar("SELECT COUNT(*) FROM bar_daily", default=0))
 
+    def daily_count(self, market: str, symbol: str, start: str, end: str) -> int:
+        """区间行数（数据浏览长区间截断提示用）。"""
+        return int(self.db.scalar(
+            "SELECT COUNT(*) FROM bar_daily WHERE market=? AND symbol=? AND trade_date BETWEEN ? AND ?",
+            (require_market(market), symbol, start, end),
+            0,
+        ))
+
     def adj_count(self, market: str | None = None) -> int:
         if market:
             return int(self.db.scalar("SELECT COUNT(*) FROM bar_adj_factor WHERE market=?", (market,), 0))
         return int(self.db.scalar("SELECT COUNT(*) FROM bar_adj_factor", default=0))
-
-    def count_bars_on(self, market: str, day: str) -> int:
-        return int(self.db.scalar("SELECT COUNT(*) FROM bar_daily WHERE market=? AND trade_date=?", (market, day), 0))
-
-    def distinct_bar_dates(self, market: str | None = None) -> list[str]:
-        if market:
-            rows = self.db.query("SELECT DISTINCT trade_date FROM bar_daily WHERE market=? ORDER BY trade_date", (market,))
-        else:
-            rows = self.db.query("SELECT DISTINCT trade_date FROM bar_daily ORDER BY trade_date")
-        return [str(r["trade_date"]) for r in rows]
 
     def coverage(self, market: str, granularity: str = "year") -> list[dict]:
         length = 4 if granularity == "year" else 7
@@ -677,20 +668,38 @@ class Repository:
     # ======================================================================
     # 质量（market 维度）
     # ======================================================================
-    def mark_scan_start(self, check_type: str, market: str, start: str | None = None, end: str | None = None) -> None:
+    def mark_scan_start(
+        self,
+        check_type: str,
+        market: str,
+        start: str | None = None,
+        end: str | None = None,
+        symbols: Sequence[str] | None = None,
+    ) -> None:
+        """扫描开始时给本轮要复查的问题打标记（detected_at=''）。
+
+        symbols 非空表示子集扫描：只标记这些标的的问题，集合外问题不得标记
+        （否则下一轮 purge 会把「未扫到」误判为「未复现」而删除）。
+        """
+        extra = ""
+        params: list[Any] = [check_type, market]
+        if symbols:
+            extra = f" AND symbol IN ({','.join('?' for _ in symbols)})"
+            params.extend(symbols)
         if start and end:
             self.db.execute(
-                """
+                f"""
                 UPDATE data_quality_issue SET detected_at = ''
                 WHERE check_type=? AND market=? AND resolved=0
-                  AND (trade_date = '' OR trade_date BETWEEN ? AND ?)
+                  AND (trade_date = '' OR trade_date BETWEEN ? AND ?){extra}
                 """,
-                (check_type, market, start, end),
+                [*params, start, end],
             )
         else:
             self.db.execute(
-                "UPDATE data_quality_issue SET detected_at='' WHERE check_type=? AND market=? AND resolved=0",
-                (check_type, market),
+                f"UPDATE data_quality_issue SET detected_at='' "
+                f"WHERE check_type=? AND market=? AND resolved=0{extra}",
+                params,
             )
 
     def insert_issues(self, issues: Iterable[dict]) -> int:
@@ -722,9 +731,18 @@ class Repository:
         market: str,
         start: str | None = None,
         end: str | None = None,
+        symbols: Sequence[str] | None = None,
     ) -> int:
+        """清除本轮标记（detected_at=''）但未复现的问题。
+
+        与 mark_scan_start 对称：symbols 非空时只清除这些标的的问题，
+        避免子集扫描把集合外的真实问题当「未复现」删掉。
+        """
         where = ["resolved = 0", "detected_at = ''", "check_type = ?", "market = ?"]
         params: list[Any] = [check_type, market]
+        if symbols:
+            where.append(f"symbol IN ({','.join('?' for _ in symbols)})")
+            params.extend(symbols)
         if start and end:
             where.append("(trade_date = '' OR trade_date BETWEEN ? AND ?)")
             params.extend([start, end])

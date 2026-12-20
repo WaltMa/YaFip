@@ -204,8 +204,17 @@ class StagingStore:
     def _sync_batch_table(self, batch_id: str, manifest: dict) -> None:
         total = sum(u["rows"] for u in manifest["units"].values())
         statuses = {u["status"] for u in manifest["units"].values()}
+        # 混合 {applied, validated} 归为最保守的 validated（该批次仍有未提交单元）；
+        # 含 created 才落 created。
         status = APPLIED if statuses == {APPLIED} else FAILED if FAILED in statuses else (
-            VALIDATED if statuses == {VALIDATED} else CREATED
+            VALIDATED if statuses <= {APPLIED, VALIDATED} else CREATED
+        )
+        units = manifest["units"].values()
+        validated_at = max((str(u.get("validated_at") or "") for u in units), default="") or None
+        applied_at = max((str(u.get("applied_at") or "") for u in units), default="") or None
+        error = next(
+            (u.get("error") for u in units if u.get("status") == FAILED and u.get("error")),
+            None,
         )
         # manifest 指纹：只摘要元数据 + 单元状态/校验和，避免对完整 units 反复序列化
         fingerprint = {
@@ -222,18 +231,19 @@ class StagingStore:
             """
             INSERT INTO staging_batch(
                 batch_id, task_id, market, dataset, file_path, rows, checksum,
-                status, created_at
-            ) VALUES(?,?,?,?,?,?,?,?,?)
+                status, validated_at, applied_at, error, created_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(batch_id) DO UPDATE SET
                 task_id=excluded.task_id, market=excluded.market, dataset=excluded.dataset,
                 file_path=excluded.file_path, rows=excluded.rows, checksum=excluded.checksum,
-                status=excluded.status
+                status=excluded.status, validated_at=excluded.validated_at,
+                applied_at=excluded.applied_at, error=excluded.error
             """,
             (
                 batch_id, manifest.get("task_id"), manifest.get("market"),
                 manifest.get("dataset"), str(self._manifest_path(
                     manifest["dataset"], manifest["market"], batch_id)),
-                total, checksum, status, now_iso(),
+                total, checksum, status, validated_at, applied_at, error, now_iso(),
             ),
         )
 
@@ -256,6 +266,11 @@ class StagingStore:
         unit["status"] = status
         if error is not None:
             unit["error"] = error
+        # 时间戳默认取当前：生产路径（fetcher/meta）不传也能在批次表留痕
+        if validated_at is None and status == VALIDATED:
+            validated_at = now_iso()
+        if applied_at is None and status == APPLIED:
+            applied_at = now_iso()
         if validated_at:
             unit["validated_at"] = validated_at
         if applied_at:
@@ -378,6 +393,13 @@ class StagingStore:
         batch 由每个单元路径的父目录推导：同一任务新写的单元与重跑复用的
         （被 kill 的旧 batch）validated 单元可在一次提交中同时入库。
         """
+        if dataset == DATASET_BARS and not (currency and vol_unit and amount_unit):
+            # I-15：单位三元组必须显式落库，无全局隐式约定。
+            # 拒绝缺参提交，防止新写路径漏传后 NULL 单位静默入库。
+            raise StagingError(
+                "bars 提交必须显式提供 currency/vol_unit/amount_unit"
+                "（I-15：单位显式落库；调用 market_units(market) 获取）"
+            )
         with _COMMIT_LOCK:  # 单写队列：全库提交串行
             return self._commit_locked(
                 dataset, market, units,
@@ -484,17 +506,23 @@ class StagingStore:
 
         全维度过滤：任务类型 / 执行器 / 标的集合必须与当前任务一致，
         防止 bars.range 遗留文件被 bars.incremental 误用。
+        同一 (unit_key, kind) 存在多个遗留批次时按批次 created_at 新者优先
+        （批目录名是 uuid，旧实现按字典序遍历使复用选择不确定）。
         """
         found: list[dict] = []
         base = self.root / dataset / market
         if not base.exists():
             return found
-        for batch_dir in sorted(base.iterdir()):
+        candidates: list[tuple[str, Path, dict]] = []
+        for batch_dir in base.iterdir():
             if not batch_dir.is_dir():
                 continue
             manifest = self._load_manifest(dataset, market, batch_dir.name)
             if manifest is None:
                 continue
+            candidates.append((str(manifest.get("created_at") or ""), batch_dir, manifest))
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        for _created_at, batch_dir, manifest in candidates:
             if task_type is not None and manifest.get("task_type") != task_type:
                 continue
             if executor is not None and manifest.get("executor") != executor:
@@ -540,9 +568,14 @@ class StagingStore:
         return found
 
     def _remove_batch_dir(self, batch_dir: Path) -> None:
-        """目录与 staging_batch 登记行同批删除，避免只增不减的孤儿行。"""
-        shutil.rmtree(batch_dir, ignore_errors=True)
+        """目录与 staging_batch 登记行同批删除，避免只增不减的孤儿行。
+
+        先删行后删目录：两步之间崩溃的最坏结果是「行没了、目录还在」，
+        下轮清理按无 manifest 分支兜底删除；反过来（先目录后行）崩溃会留下
+        永远无消费方的孤儿行。
+        """
         self.db.execute("DELETE FROM staging_batch WHERE batch_id=?", (batch_dir.name,))
+        shutil.rmtree(batch_dir, ignore_errors=True)
 
     def cleanup_succeeded(self, retention_days: int = 30) -> int:
         """任务成功后自动清理：读取当前水位，按保留策略删除已完成的过程文件。
@@ -553,7 +586,9 @@ class StagingStore:
         """
         watermarks = {
             str(row["market"]): row["last_trade_date"]
-            for row in self.db.query("SELECT market, last_trade_date FROM sync_state")
+            for row in self.db.query(
+                "SELECT market, last_trade_date FROM sync_state WHERE dataset='bars' AND scope='WHITELIST'"
+            )
         }
         return self.cleanup(retention_days, watermarks)
 
@@ -592,6 +627,8 @@ class StagingStore:
                         try:
                             dir_date = date.fromtimestamp(batch_dir.stat().st_mtime).isoformat()
                         except FileNotFoundError:
+                            # 目录已被（并发清理）删掉：登记行可能是上次删除中断的孤儿，一并清掉
+                            self.db.execute("DELETE FROM staging_batch WHERE batch_id=?", (batch_dir.name,))
                             continue
                         if dir_date < cutoff:
                             self._remove_batch_dir(batch_dir)
@@ -607,11 +644,27 @@ class StagingStore:
                                 removable = False
                                 break
                         elif status == VALIDATED:
-                            # bars validated 必须保留（复用）；meta validated 超过保留期可清理
-                            # （重跑成本低，避免无限堆积）
-                            if dataset_dir.name == DATASET_META and created < cutoff:
+                            if dataset_dir.name == DATASET_META:
+                                # meta validated 重跑成本低：超过保留期可清理，避免无限堆积
+                                if created < cutoff:
+                                    continue
+                                removable = False
+                                break
+                            # bars validated 的可清规则（否则孤儿批次无界滞留）：
+                            # - incremental：复用窗口从水位+1 起，unit_key ≤ 水位的单元
+                            #   永远不会再进任何未来增量窗口（复用也按标的集合隔离，
+                            #   失配批次同样被覆盖）→ 可清；
+                            # - range：复用只发生在 incremental 分支（I-11），range
+                            #   validated 从不参与复用 → 超保留期即清；
+                            # - 无水位（从未推进）一律保留：重跑仍可能复用（I-10/I-12）。
+                            if task_type == "bars.incremental":
+                                if watermark is not None and str(unit["unit_key"]) <= watermark:
+                                    continue
+                                removable = False
+                                break
+                            if created < cutoff:
                                 continue
-                            removable = False  # 已校验未提交：保留用于复用
+                            removable = False
                             break
                         elif status == APPLIED:
                             # incremental 文件保留到水位覆盖其交易日；

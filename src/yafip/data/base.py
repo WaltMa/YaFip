@@ -42,6 +42,33 @@ class TokenInvalid(FatalDataSourceError):
     pass
 
 
+# api_url 白名单（I-20）：保存侧与读取侧（tushare._pro 的防御深度）共用同一规则。
+# token 会随请求发送到该地址——明文 http 到任意远程主机会导致 token 被重定向窃取。
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def api_url_violation(url: str | None) -> str | None:
+    """校验 api_url（纯函数）：返回违规原因，None = 通过。"""
+    from urllib.parse import urlsplit
+
+    text = str(url or "").strip()
+    if not text:
+        return None
+    try:
+        parts = urlsplit(text if "://" in text else "https://" + text)
+    except ValueError:
+        return "api_url 不是合法 URL"
+    scheme = (parts.scheme or "https").lower()
+    hostname = (parts.hostname or "").lower()
+    if not hostname:
+        return "api_url 缺少主机名"
+    if scheme == "https":
+        return None  # 官方 / 自定义 https 网关均可（token 走 TLS）
+    if scheme == "http" and hostname in _LOCAL_HOSTS:
+        return None  # 本机调试网关
+    return "api_url 仅允许 https（或本机 http://127.0.0.1 调试地址），防止 token 被明文发送到远程主机"
+
+
 def normalize_date(value: Any) -> str | None:
     """tushare 的 20250103 / Timestamp / '2025-01-03' 统一为 ISO。"""
     if value is None:
@@ -89,6 +116,12 @@ class DataSource(ABC):
     # 日历是否覆盖全部自然日（含休市日）。True → 缺失按“无行”判定；
     # False → 只按相邻开市日的大间隔判洞（周末/节假日属正常形态）。
     calendar_dense: bool = False
+    # 抓取单元形态：
+    # - "date"：源支持按交易日取全市场（tushare daily），fetcher 逐日调 get_daily；
+    # - "symbol"：源只能按标的取历史（akshare/Sina），逐日调用会退化为
+    #   「窗口天数 × 标的数」次全历史下载——fetcher 改走 get_daily_window，
+    #   按标的批量取一次再按日切分（入库/复用/水位语义不变）。
+    fetch_unit: str = "date"
 
     @abstractmethod
     def get_stock_list(self, market: str) -> pd.DataFrame: ...
@@ -112,3 +145,17 @@ class DataSource(ABC):
 
     @abstractmethod
     def test_connection(self) -> dict: ...
+
+    def get_daily_window(
+        self,
+        market: str,
+        symbols: list[str],
+        start: str,
+        end: str,
+    ) -> pd.DataFrame:
+        """按窗口取数：返回 [start, end] 内全部标的的日线（ts_code 契约同 get_daily）。
+
+        仅 fetch_unit="symbol" 的源需要实现；单标的失败经
+        `df.attrs["failed_symbols"]` 透传（与 get_daily 一致，fetcher 汇总进任务结果）。
+        """
+        raise NotImplementedError(f"{self.name} 不支持按窗口取数（fetch_unit != symbol）")

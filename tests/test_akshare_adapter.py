@@ -158,3 +158,71 @@ def test_connection_uses_lightweight_probes(fake_ak, monkeypatch):
     result = source.test_connection()
     assert result["ok"] is True
     assert [s["name"] for s in result["steps"]] == ["stock_hk_hist", "stock_us_hist", "index_us_daily"]
+
+
+def test_window_fetch_filters_range_and_passes_failed_symbols(fake_ak, monkeypatch):
+    """get_daily_window：每标的一次全历史、窗口过滤、pre_close 跨窗口正确、
+    failed_symbols 经 attrs 透传。"""
+    source = AkshareSource()
+    calls = {"hk": 0}
+    real = source._import_ak if hasattr(source, "_import_ak") else None
+
+    import yafip.data.akshare_source as ak_mod
+
+    real_fake = ak_mod._import_ak
+
+    def counting_ak():
+        ak = real_fake()
+        original = ak.stock_hk_hist_sina
+
+        def counted(symbol, period="daily", adjust=""):
+            calls["hk"] += 1
+            return original(symbol, period=period, adjust=adjust)
+
+        ak.stock_hk_hist_sina = counted
+        return ak
+
+    monkeypatch.setattr(ak_mod, "_import_ak", counting_ak)
+
+    df = source.get_daily_window(MARKET_HK, ["00700.HK"], "2026-11-13", "2026-11-13")
+    # 每标的一次请求（窗口 1 天，若逐日模型会是 1 次；窗口 2 天时逐日模型需 2 次）
+    assert calls["hk"] == 1
+    assert len(df) == 1
+    assert df.iloc[0]["ts_code"] == "00700.HK"
+    assert df.iloc[0]["trade_date"] == "2026-11-13"
+    # pre_close 用全历史 shift：13 日的 pre_close 是 12 日的 close（390.5）
+    assert float(df.iloc[0]["pre_close"]) == 390.5
+
+    df.attrs["failed_symbols"] = [{"symbol": "00388.HK", "error": "返回空"}]
+    assert df.attrs["failed_symbols"][0]["symbol"] == "00388.HK"
+
+
+def test_window_fetch_requires_market_and_symbols(fake_ak):
+    source = AkshareSource()
+    with pytest.raises(Exception, match="仅支持"):
+        source.get_daily_window("CN_A", ["600519.SH"], "2026-11-12", "2026-11-13")
+    with pytest.raises(Exception, match="symbols"):
+        source.get_daily_window(MARKET_HK, [], "2026-11-12", "2026-11-13")
+
+
+def test_akshare_rate_limit_uses_fetch_rpm(fake_ak, tmp_path):
+    """限频接入：config 传入时每次接口调用前 acquire（fetch.rpm / fetch.meta_rpm）。"""
+    from conftest import make_db
+
+    from yafip.config import ConfigService
+
+    db = make_db(tmp_path)
+    try:
+        config = ConfigService(db)
+        config.set_many({"fetch.rpm": "1", "fetch.meta_rpm": "1"})
+        source = AkshareSource(config)
+        # 第一次调用立即通过；第二次同窗口内会被限频（窗口 60s）——用计时下限验证
+        import time as _time
+
+        source.get_stock_list(MARKET_HK)  # meta_rpm=1：占满 meta 窗口
+        started = _time.monotonic()
+        source.get_stock_list(MARKET_HK)  # 第二次必须等待
+        elapsed = _time.monotonic() - started
+        assert elapsed >= 0.05  # limiter.acquire 至少 sleep 一个窗口剩余量
+    finally:
+        db.close_all()

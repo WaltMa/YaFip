@@ -41,7 +41,7 @@ def setup_service(tmp_path, with_metrics: bool = True, pin_threshold: bool = Tru
     repo = Repository(db)
     audit = AuditService(db)
     source = FakeSource()
-    service = WhitelistService(db, repo, config, audit, source)
+    service = WhitelistService(db, repo, config, audit)
     seed_calendar(db, MARKET)
     if with_metrics:
         seed_metrics(db, repo)
@@ -172,3 +172,46 @@ def test_add_member_other_markets_unaffected(tmp_path):
     assert service.add_member("HK", "00700.HK")["symbol"] == "00700.HK"
     assert service.add_member("US", "AAPL")["symbol"] == "AAPL"
     assert repo.member_count() == 2
+
+
+def test_add_member_hk_code_normalized_to_five_digits(tmp_path):
+    """HK 代码入库必须补零到 5 位（Sina 接口与 bar_daily 主键口径）：
+    0700.HK / 700 / 00700.HK 全部归一到同一主键，重复新增 409。"""
+    db, config, repo, service = setup_service(tmp_path)
+    assert service.add_member("HK", "0700.HK")["symbol"] == "00700.HK"
+    from yafip.data.whitelist import WhitelistMemberExists
+
+    with pytest.raises(WhitelistMemberExists):
+        service.add_member("HK", "700")
+    with pytest.raises(WhitelistMemberExists):
+        service.add_member("HK", "00700.HK")
+    assert repo.member_count("HK") == 1
+
+
+def test_add_member_us_rejects_invalid_and_cross_market(tmp_path):
+    """白名单 US 入口必须有格式校验（normalize_symbol 的 US 路径不校验，
+    _normalize 必须补 validate_symbol）：串市场后缀与任意串都拒绝。"""
+    db, config, repo, service = setup_service(tmp_path)
+    from yafip.data.whitelist import WhitelistError
+
+    with pytest.raises(WhitelistError):
+        service.add_member("US", "600519.SH")
+    with pytest.raises(WhitelistError):
+        service.add_member("US", "hello world")
+    assert service.add_member("US", "BRK.B")["symbol"] == "BRK.B"
+    assert repo.member_count("US") == 1
+
+
+def test_update_member_preserves_computed_at(tmp_path):
+    """改备注不改变「入选时间」：update_member 必须透传原 computed_at。"""
+    db, config, repo, service = setup_service(tmp_path)
+    service.add_member(MARKET, "600519.SH")
+    old = "2023-06-01T00:00:00"
+    db.execute(
+        "UPDATE whitelist_member SET computed_at=? WHERE market=? AND symbol=?",
+        (old, MARKET, "600519.SH"),
+    )
+    service.update_member(MARKET, "600519.SH", reason="新备注")
+    member = repo.get_member(MARKET, "600519.SH")
+    assert member["computed_at"] == old
+    assert member["reason"] == "新备注"

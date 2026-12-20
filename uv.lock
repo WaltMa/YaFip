@@ -1887,7 +1887,6 @@ dependencies = [
     { name = "fastapi" },
     { name = "pandas" },
     { name = "pydantic" },
-    { name = "six" },
     { name = "tushare" },
     { name = "uvicorn", extra = ["standard"] },
 ]
@@ -1904,7 +1903,6 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.115" },
     { name = "pandas", specifier = ">=2.2" },
     { name = "pydantic", specifier = ">=2.8" },
-    { name = "six", specifier = ">=1.16" },
     { name = "tushare", specifier = ">=1.4.6" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.32" },
 ]

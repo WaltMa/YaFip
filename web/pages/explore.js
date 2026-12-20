@@ -20,6 +20,7 @@
     const [priceType, setPriceType] = React.useState("raw");
     const [rows, setRows] = React.useState([]);
     const [loading, setLoading] = React.useState(false);
+    const [truncated, setTruncated] = React.useState(false);
     const canAdj = market === "CN_A";
     const units = MARKET_UNITS[market] || MARKET_UNITS.CN_A;
 
@@ -55,6 +56,7 @@
         }
         const dates = Y.fmt.range(range);
         setLoading(true);
+        setTruncated(false);
         Y.api(
           "/data/daily" +
             Y.qs({
@@ -68,6 +70,7 @@
         )
           .then(function (data) {
             setRows(data.items || []);
+            setTruncated(!!data.has_more);
           })
           .catch(Y.notifyError)
           .finally(function () {
@@ -159,6 +162,15 @@
         />
 
         <${antd.Card}>
+          ${tsCode && truncated
+            ? html`<${antd.Alert}
+                style=${{ marginBottom: 12 }}
+                type="warning"
+                showIcon
+                message="结果超出单次查询上限，仅显示前 5000 行"
+                description="请缩小日期范围分批查看（区间总行数见请求返回的 total 字段）。"
+              />`
+            : null}
           ${tsCode
             ? html`<${antd.Table}
                 rowKey="trade_date"

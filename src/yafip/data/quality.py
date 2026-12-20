@@ -40,8 +40,14 @@ class QualityService:
             symbols = sorted(self.whitelist.state(market))
 
         ctx.progress(3, "标记本轮检查", market)
-        for check_type in ("invalid_ohlc", "adj_missing", "missing_days", "row_count_anomaly"):
-            self.repo.mark_scan_start(check_type, market, start, end)
+        # 标记/清除只针对「本轮确实重新检查且可安全判定未复现」的检查项：
+        # - invalid_ohlc / adj_missing 按本轮 symbols 子集标记（子集扫描不清集合外问题）；
+        # - missing_days 的问题是段级（trade_date 为空、无日期区间列），改日期范围重扫
+        #   会把历史段问题误判为未复现——不参与标记/清除，未复现项保留、由页面人工解决；
+        # - row_count_anomaly 是市场级检查（不看 symbols），保持全市场标记。
+        for check_type in ("invalid_ohlc", "adj_missing"):
+            self.repo.mark_scan_start(check_type, market, start, end, symbols=symbols or None)
+        self.repo.mark_scan_start("row_count_anomaly", market, start, end)
 
         collected: list[dict] = []
         summary: dict[str, int] = {}
@@ -75,8 +81,9 @@ class QualityService:
             collected = collected[: MAX_ISSUES_PER_CHECK * 4]
         written = self.repo.insert_issues(collected)
         removed = 0
-        for check_type in ("invalid_ohlc", "adj_missing", "missing_days", "row_count_anomaly"):
-            removed += self.repo.purge_stale_issues(check_type, market, start, end)
+        for check_type in ("invalid_ohlc", "adj_missing"):
+            removed += self.repo.purge_stale_issues(check_type, market, start, end, symbols=symbols or None)
+        removed += self.repo.purge_stale_issues("row_count_anomaly", market, start, end)
         ctx.progress(100, "完成", f"新增 {written} 条，清除未复现 {removed} 条")
         ctx.log("INFO", f"质量扫描完成：{market} {summary}")
         return {
@@ -233,20 +240,3 @@ class QualityService:
             for r in rows
             if int(r["n"]) < median * 0.5
         ][:MAX_ISSUES_PER_CHECK]
-
-    # ----------------------------------------------------------------------
-    def missing_dates_for(self, market: str, symbol: str, start: str, end: str) -> list[str]:
-        instrument = self.repo.get_instrument(market, symbol)
-        if instrument is None:
-            return []
-        lo = max(str(instrument.get("list_date") or start)[:10], start)
-        hi = min(str(instrument.get("delist_date") or end)[:10], end)
-        if lo > hi:
-            return []
-        expected = self.repo.open_dates(market, lo, hi)
-        rows = self.db.query(
-            "SELECT trade_date FROM bar_daily WHERE market=? AND symbol=? AND trade_date BETWEEN ? AND ?",
-            (market, symbol, lo, hi),
-        )
-        actual = {str(r["trade_date"]) for r in rows}
-        return [d for d in expected if d not in actual]

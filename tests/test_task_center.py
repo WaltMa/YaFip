@@ -246,3 +246,42 @@ def test_success_hook_exception_does_not_fail_task(tmp_path):
         "SELECT message FROM task_log WHERE task_id=? AND level='WARN'", (task_id,)
     )]
     assert any("cleanup broken" in r["message"] for r in warns)
+
+
+def test_shutdown_finalizes_stopping_task(tmp_path):
+    """shutdown 的兜底 UPDATE 必须覆盖 STOPPING（kill 后 handler 卡 IO 的场景），
+    否则该任务永久停留 STOPPING 占着 lock_key，只能等下次启动 recover 兜底。"""
+    db, center = make_center(tmp_path)
+
+    release = threading.Event()
+
+    def slow_handler(ctx, params):
+        # 不调用 checkpoint：模拟 handler 卡在网络 IO（收不到取消信号）
+        release.wait(5)
+        return {"value": 1}
+
+    center.register("slow", slow_handler)
+    task_id = center.submit(spec("slow"))
+    wait_for(center, task_id, {"RUNNING"})
+    center.kill(task_id)
+    wait_for(center, task_id, {"STOPPING"})
+    # handler 仍卡住（未释放 release）：shutdown 不等待，直接落终态
+    center.shutdown()
+    release.set()
+    record = center.get(task_id)
+    assert record["status"] == "FAILED", record["status"]
+    # 活跃计数归零：lock_key 不再被占用（shutdown 后线程池已关闭，不再提交新任务验证）
+    assert center.active_count() == 0
+
+
+def test_update_progress_ignores_terminal_task(tmp_path):
+    """终态守卫：kill/shutdown 落终态后，迟到的 progress 不得覆盖 stage/message。"""
+    db, center = make_center(tmp_path)
+    center.register("ok", lambda ctx, params: {"value": 1})
+    task_id = center.submit(spec("ok"))
+    wait_for(center, task_id, {"SUCCESS"})
+    # 模拟 handler 线程在任务成功落库后才调用的迟到进度
+    center.update_progress(task_id, 50, "执行中", "迟到的进度")
+    record = center.get(task_id)
+    assert record["status"] == "SUCCESS"
+    assert record["stage"] == "完成"

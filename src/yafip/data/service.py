@@ -11,7 +11,7 @@ from yafip.config import ConfigService
 from yafip.core.task_center import TaskCenter, TaskSpec
 from yafip.data.derived.params import plan_rebuild
 from yafip.data.executors import ExecutorRegistry, ensure_iso_date
-from yafip.data.market import MARKET_CN_A
+from yafip.data.market import MARKET_CN_A, require_market, validate_symbol
 from yafip.data.tasks.derived import (
     EXECUTOR as EXECUTOR_DERIVED,
     HANDLER as HANDLER_DERIVED,
@@ -64,12 +64,24 @@ class DataService:
 
     # -- 质量扫描（辅助任务，直连提交） -------------------------------------
     def create_quality_scan(self, params: dict[str, Any]) -> str:
+        """提交前全量校验（对齐 derived.rebuild 的 plan_rebuild）：不合法 400 不进队列。
+
+        market/symbols 尤其重要：symbols 是 P1-2 之后的清除范围依据，串市场/非法
+        标的进队列后只会在 handler 里 FAILED，且可能静默扫描到空集合。
+        """
         payload = dict(params or {})
         market = str(payload.get("market") or MARKET_CN_A)
+        require_market(market)  # MarketError（6001）→ 400
         payload["market"] = market
         for key in ("start", "end"):
             if payload.get(key) is not None:
                 payload[key] = ensure_iso_date(payload[key], key)
+        raw_symbols = payload.get("symbols") or []
+        if not isinstance(raw_symbols, list):
+            from yafip.data.executors import ExecutorError
+
+            raise ExecutorError("参数 symbols 必须是标的列表")
+        payload["symbols"] = [validate_symbol(market, str(s).strip()) for s in raw_symbols if str(s).strip()]
         spec = TaskSpec(
             task_type="quality.scan",
             executor="tushare.quality.scan",

@@ -94,7 +94,17 @@ def list_tasks(
 @router.get("/{task_id}")
 def get_task(task_id: str, request: Request):
     ctx = get_ctx(request)
-    return ok(_decode(ctx.tasks.get(task_id)))
+    item = _decode(ctx.tasks.get(task_id))
+    # staging 批次登记（_sync_batch_table 维护）：任务详情展示抓取/校验/提交痕迹
+    item["staging_batches"] = [
+        dict(row)
+        for row in ctx.db.query(
+            "SELECT batch_id, market, dataset, rows, status, error, created_at, validated_at, applied_at "
+            "FROM staging_batch WHERE task_id=? ORDER BY created_at DESC LIMIT 20",
+            (task_id,),
+        )
+    ]
+    return ok(item)
 
 
 @router.get("/{task_id}/logs")

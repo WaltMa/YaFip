@@ -75,7 +75,7 @@ def test_bars_isolated_per_market(tmp_path):
 def test_whitelist_is_per_market(tmp_path):
     db = make_db(tmp_path)
     repo = Repository(db)
-    whitelist = WhitelistService(db, repo, ConfigService(db), AuditService(db), FakeSource())
+    whitelist = WhitelistService(db, repo, ConfigService(db), AuditService(db))
     try:
         whitelist.add_member(MARKET_CN_A, "600519.SH")
         whitelist.add_member(MARKET_HK, "00700.HK")

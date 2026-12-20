@@ -19,7 +19,6 @@ from yafip.core.db import Database, now_iso
 from yafip.data.derived import state
 from yafip.data.derived.aggregate import DERIVED_COLUMNS
 
-BATCH_SIZE = 20_000
 # 重建写入每批标的数：单事务过大会长时间持有 SQLite 写锁，
 # 阻塞任务 kill/progress/log 等直写（busy_timeout 后 database is locked）。
 # 每批按标的粒度提交，单个标的的五个周期仍保持原子替换。

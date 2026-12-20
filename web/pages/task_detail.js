@@ -173,6 +173,26 @@
                             <${antd.Table} rowKey="trade_date" size="small" pagination=${{ pageSize: 10 }} dataSource=${failedUnits} columns=${resultColumns} />
                           <//>`
                         : null}
+                      ${(record.staging_batches || []).length
+                        ? html`<${antd.Card} size="small" title="Staging 批次" style=${{ marginBottom: 16 }}>
+                            <${antd.Table}
+                              rowKey="batch_id"
+                              size="small"
+                              pagination=${false}
+                              dataSource=${record.staging_batches}
+                              columns=${[
+                                { title: "批次", dataIndex: "batch_id", width: 130, render: (v) => html`<span className="mono">${Y.fmt.shortId(v)}</span>` },
+                                { title: "市场", dataIndex: "market", width: 80 },
+                                { title: "数据集", dataIndex: "dataset", width: 80 },
+                                { title: "行数", dataIndex: "rows", width: 90, render: (v) => Y.fmt.num(v) },
+                                { title: "状态", dataIndex: "status", width: 100 },
+                                { title: "校验时间", dataIndex: "validated_at", width: 150, render: (v) => Y.fmt.time(v) },
+                                { title: "提交时间", dataIndex: "applied_at", width: 150, render: (v) => Y.fmt.time(v) },
+                                { title: "错误", dataIndex: "error", ellipsis: true },
+                              ]}
+                            />
+                          <//>`
+                        : null}
                       <${antd.Card} size="small" title="结果 JSON">
                         <${Y.JsonViewer} value=${result} />
                       <//>

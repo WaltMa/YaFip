@@ -164,19 +164,92 @@ def test_invalid_rows_and_adj_missing_respect_symbols_filter(tmp_path):
         db.close_all()
 
 
-def test_missing_dates_for_respects_listing_window(tmp_path):
-    """缺失日按上市/退市日期裁剪，且返回实际缺失的自然交易日。"""
+def test_scan_does_not_purge_missing_days_or_out_of_subset(tmp_path):
+    """三组防误删场景：
+    a) missing_days 问题为段级（trade_date=''）：改日期范围重扫不清除；
+    b) 子集扫描不清集合外标的的问题；
+    c) 全量扫描仍清除本轮标记未复现的问题。"""
     db, repo, quality = _service(tmp_path)
     try:
         seed_calendar(db, days=DATES)
+        # 两条旧问题：missing_days（段级）与另一个标的的 invalid_ohlc
         db.execute(
-            "INSERT INTO instrument(market, symbol, asset_type, list_date, delist_date, source, updated_at) "
-            "VALUES(?, 'NEW.SZ', 'STOCK', ?, NULL, 'fake', '2025-01-01T00:00:00')",
-            (MARKET_CN_A, DATES[1]),
+            "INSERT INTO data_quality_issue(check_type, market, symbol, trade_date, detail, detected_at, resolved) "
+            "VALUES('missing_days', ?, '000001.SZ', '', 'missing=3/3（2024-01-01~2024-12-31，可能含停牌）', '2024-12-01T00:00:00', 0)",
+            (MARKET_CN_A,),
         )
-        assert quality.missing_dates_for(MARKET_CN_A, "NEW.SZ", DATES[0], DATES[-1]) == [
-            DATES[1], DATES[2]
-        ]
-        assert quality.missing_dates_for(MARKET_CN_A, "UNKNOWN.SZ", DATES[0], DATES[-1]) == []
+        db.execute(
+            "INSERT INTO data_quality_issue(check_type, market, symbol, trade_date, detail, detected_at, resolved) "
+            "VALUES('invalid_ohlc', ?, '000002.SZ', ?, '旧问题', '2024-12-01T00:00:00', 0)",
+            (MARKET_CN_A, DATES[0]),
+        )
+
+        # 子集扫描：只扫 000001.SZ
+        ctx = FakeContext("quality-subset")
+        quality.scan(
+            ctx,
+            {"market": MARKET_CN_A, "start": DATES[0], "end": DATES[-1], "symbols": ["000001.SZ"]},
+        )
+        rows = {
+            (str(r["check_type"]), str(r["symbol"])): str(r["detected_at"])
+            for r in db.query("SELECT * FROM data_quality_issue")
+        }
+        # a) missing_days 不参与标记/清除：detected_at 保持旧值
+        assert rows[("missing_days", "000001.SZ")] == "2024-12-01T00:00:00"
+        # b) 集合外的 invalid_ohlc（000002.SZ）未被标记/清除
+        assert rows[("invalid_ohlc", "000002.SZ")] == "2024-12-01T00:00:00"
+
+        # 全量扫描（symbols 为空 → 白名单全量，本测试库白名单为空 → 全市场）
+        ctx = FakeContext("quality-full")
+        quality.scan(
+            ctx,
+            {"market": MARKET_CN_A, "start": DATES[0], "end": DATES[-1], "symbols": []},
+        )
+        remaining = {
+            (str(r["check_type"]), str(r["symbol"]))
+            for r in db.query("SELECT * FROM data_quality_issue")
+        }
+        # c) invalid_ohlc 未复现被清除；missing_days 恒保留
+        assert ("invalid_ohlc", "000002.SZ") not in remaining
+        assert ("missing_days", "000001.SZ") in remaining
     finally:
         db.close_all()
+
+
+def test_quality_scan_api_validates_and_audits(tmp_path):
+    """API 提交校验（本轮 #5）：非法 market/串市场 symbols 400 不进队列；
+    合法提交写审计并正常跑完（空库扫描应 SUCCESS）。"""
+    import time as _time
+
+    from fastapi.testclient import TestClient
+
+    from yafip.server import create_app
+
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        resp = client.post("/api/data/quality-scan", json={"market": "XX"})
+        assert resp.status_code == 400
+        assert resp.json()["code"] == 6001
+
+        resp = client.post(
+            "/api/data/quality-scan", json={"market": "CN_A", "symbols": ["00700.HK"]}
+        )
+        assert resp.status_code == 400
+
+        resp = client.post(
+            "/api/data/quality-scan",
+            json={"market": "CN_A", "start": "2025-01-01", "end": "2025-01-31"},
+        )
+        assert resp.status_code == 202
+        task_id = resp.json()["data"]["task_id"]
+        rows = client.app.state.ctx.db.query(
+            "SELECT action, target FROM audit_log WHERE action='quality.scan.submit'"
+        )
+        assert len(rows) == 1 and rows[0]["target"] == "CN_A"
+
+        ctx = client.app.state.ctx
+        deadline = _time.monotonic() + 5
+        while _time.monotonic() < deadline:
+            if ctx.tasks.get(task_id)["status"] in ("SUCCESS", "FAILED", "KILLED"):
+                break
+            _time.sleep(0.05)
+        assert ctx.tasks.get(task_id)["status"] == "SUCCESS"

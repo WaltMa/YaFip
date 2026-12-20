@@ -15,3 +15,5 @@ web/vendor/*.map
 comate
 .comate/
 .coverage
+
+.vscode/

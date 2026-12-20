@@ -188,3 +188,28 @@ def test_sse_stream_headers_and_connected_event(tmp_path):
                 first = next(response.iter_text())
                 assert 'data: {"type": "connected"' in first
                 assert f'"task_id": {json.dumps(expected_task_id)}' in first
+
+
+def test_get_task_includes_staging_batches(tmp_path):
+    """任务详情响应附带 staging 批次登记（消费方：详情页 Staging 批次卡片）。"""
+    with _client(tmp_path) as client:
+        tasks = client.app.state.ctx.tasks
+        task_id = _submit(tasks, "quick", lambda ctx, params: {"ok": True})
+        _wait_status(tasks, task_id, {"SUCCESS"})
+        resp = client.get(f"/api/tasks/{task_id}")
+        assert resp.status_code == 200
+        data = resp.json()["data"]
+        assert data["staging_batches"] == []
+
+        # 写一个 staging 批次登记，详情应返回该行
+        ctx = client.app.state.ctx
+        ctx.db.execute(
+            "INSERT INTO staging_batch(batch_id, task_id, market, dataset, file_path, rows, "
+            "status, created_at) VALUES('b-x', ?, 'CN_A', 'bars', 'p', 3, 'applied', '2025-01-01T00:00:00')",
+            (task_id,),
+        )
+        resp = client.get(f"/api/tasks/{task_id}")
+        batches = resp.json()["data"]["staging_batches"]
+        assert len(batches) == 1
+        assert batches[0]["batch_id"] == "b-x"
+        assert batches[0]["status"] == "applied"

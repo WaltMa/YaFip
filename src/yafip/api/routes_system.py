@@ -87,6 +87,15 @@ def stop_service(request: Request, force: bool = False):
 @router.post("/system/vacuum")
 def vacuum(request: Request):
     ctx = get_ctx(request)
+    # VACUUM 需要独占访问：运行中任务持有写事务时会互抢写锁
+    # （任务报 database is locked 或 vacuum 500），先检查活跃任务
+    active = ctx.tasks.active_count()
+    if active:
+        raise ApiError(
+            f"有 {active} 个运行中/排队任务，VACUUM 需要独占数据库；请等待任务结束或先停止任务",
+            "9999",
+            409,
+        )
     before = ctx.db.file_size()
     ctx.db.vacuum()
     after = ctx.db.file_size()
@@ -132,10 +141,15 @@ def cleanup(request: Request):
 
     quality_deleted = ctx.repo.cleanup_resolved_issues(cutoff)
 
+    # 审计日志按同一保留期清理（否则只增不减：每次提交/操作都写一行）
+    audit_deleted = ctx.db.execute("DELETE FROM audit_log WHERE ts < ?", (cutoff,))
+
     # staging 保留策略清理（水位覆盖 / retention_days 兜底）
     watermarks = {
         str(row["market"]): row["last_trade_date"]
-        for row in ctx.db.query("SELECT market, last_trade_date FROM sync_state")
+        for row in ctx.db.query(
+            "SELECT market, last_trade_date FROM sync_state WHERE dataset='bars' AND scope='WHITELIST'"
+        )
     }
     staging_deleted = ctx.staging.cleanup(
         ctx.config.get_int("staging.retention_days", 30), watermarks
@@ -144,7 +158,7 @@ def cleanup(request: Request):
     ctx.audit.write(
         "system.cleanup",
         f"before={cutoff}",
-        f"tasks={len(ids)} quality={quality_deleted} staging={staging_deleted}",
+        f"tasks={len(ids)} quality={quality_deleted} staging={staging_deleted} audit={audit_deleted}",
     )
     return ok(
         {
@@ -153,6 +167,7 @@ def cleanup(request: Request):
             "deleted_tasks": len(ids),
             "deleted_quality": quality_deleted,
             "deleted_staging": staging_deleted,
+            "deleted_audit": audit_deleted,
         }
     )
 

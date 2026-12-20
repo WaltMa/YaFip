@@ -15,6 +15,7 @@ from yafip.data.staging import (
     APPLIED,
     DATASET_BARS,
     DATASET_META,
+    FAILED,
     KIND_ADJ,
     KIND_BARS,
     KIND_INSTRUMENT,
@@ -469,3 +470,218 @@ def test_save_manifest_is_atomic_on_write_failure(tmp_path, monkeypatch):
 
     assert path.read_text(encoding="utf-8") == before
     assert store._load_manifest(DATASET_BARS, MARKET, "b1") == original
+
+
+def test_commit_requires_units_for_bars(tmp_path):
+    """I-15：bars 提交必须显式提供单位三元组，缺参直接拒绝（不碰 DB）。"""
+    db, repo, store = make_store(tmp_path)
+    csv = store.write_unit(
+        batch_id="b-units", task_id="t-units", task_type="bars.range",
+        executor="tushare.bars.range", source="tushare", market=MARKET,
+        dataset=DATASET_BARS, unit_key="2025-01-02", kind=KIND_BARS,
+        df=_bars_df(), params_snapshot={},
+    )
+    store.mark_unit_status(DATASET_BARS, MARKET, "b-units", csv.name, VALIDATED)
+    with pytest.raises(StagingError, match="currency/vol_unit/amount_unit"):
+        store.commit_units(DATASET_BARS, MARKET, [(csv, KIND_BARS)], source="tushare")
+    # 缺一个也不行
+    with pytest.raises(StagingError):
+        store.commit_units(DATASET_BARS, MARKET, [(csv, KIND_BARS)], source="tushare",
+                           currency="CNY", vol_unit="手")
+    # 校验失败不应污染：单元仍是 validated
+    row = db.query_one("SELECT status FROM staging_batch WHERE batch_id='b-units'")
+    assert row["status"] == VALIDATED
+    # 补齐后可提交
+    committed = store.commit_units(DATASET_BARS, MARKET, [(csv, KIND_BARS)], source="tushare",
+                                   currency="CNY", vol_unit="手", amount_unit="千元")
+    assert committed == 1
+
+
+def test_batch_table_writes_timestamps_and_error(tmp_path):
+    """staging_batch 消费方所需三列（validated_at/applied_at/error）随状态写入；
+    混合 {applied, validated} 归类为最保守的 validated。"""
+    db, repo, store = make_store(tmp_path)
+    bars = store.write_unit(
+        batch_id="b-mix", task_id="t-mix", task_type="bars.range",
+        executor="tushare.bars.range", source="tushare", market=MARKET,
+        dataset=DATASET_BARS, unit_key="2025-01-02", kind=KIND_BARS,
+        df=_bars_df(), params_snapshot={},
+    )
+    adj_df = pd.DataFrame(
+        [{"symbol": "600519.SH", "trade_date": "2025-01-02", "adj_factor": 1.0}]
+    )
+    adj = store.write_unit(
+        batch_id="b-mix", task_id="t-mix", task_type="bars.range",
+        executor="tushare.bars.range", source="tushare", market=MARKET,
+        dataset=DATASET_BARS, unit_key="2025-01-02", kind=KIND_ADJ,
+        df=adj_df, params_snapshot={},
+    )
+    store.mark_unit_status(DATASET_BARS, MARKET, "b-mix", bars.name, VALIDATED)
+    store.mark_unit_status(DATASET_BARS, MARKET, "b-mix", adj.name, VALIDATED)
+    row = db.query_one("SELECT * FROM staging_batch WHERE batch_id='b-mix'")
+    assert row["status"] == VALIDATED
+    assert row["validated_at"] is not None
+
+    # adj 单元标 failed（校验失败路径）：error 落表，批次仍 validated（bars 已验证）
+    store.mark_unit_status(DATASET_BARS, MARKET, "b-mix", adj.name, FAILED, error="因子缺失")
+    row = db.query_one("SELECT * FROM staging_batch WHERE batch_id='b-mix'")
+    assert row["status"] == FAILED
+    assert row["error"] == "因子缺失"
+
+    # 恢复 adj → 提交 → 批次 applied + applied_at 写入
+    store.mark_unit_status(DATASET_BARS, MARKET, "b-mix", adj.name, VALIDATED)
+    store.commit_units(DATASET_BARS, MARKET, [(bars, KIND_BARS), (adj, KIND_ADJ)],
+                       source="tushare", currency="CNY", vol_unit="手", amount_unit="千元")
+    row = db.query_one("SELECT * FROM staging_batch WHERE batch_id='b-mix'")
+    assert row["status"] == APPLIED
+    assert row["applied_at"] is not None
+    assert row["validated_at"] is not None
+    assert row["error"] is None
+
+
+def test_mixed_applied_validated_classified_as_validated(tmp_path):
+    """applied + validated 混合批次（commit 后标 applied 中途失败）归类为 validated，
+    不再落 created 与单元实态矛盾。"""
+    db, repo, store = make_store(tmp_path)
+    bars = store.write_unit(
+        batch_id="b-half", task_id="t-half", task_type="bars.range",
+        executor="tushare.bars.range", source="tushare", market=MARKET,
+        dataset=DATASET_BARS, unit_key="2025-01-02", kind=KIND_BARS,
+        df=_bars_df(), params_snapshot={},
+    )
+    adj_df = pd.DataFrame(
+        [{"symbol": "600519.SH", "trade_date": "2025-01-02", "adj_factor": 1.0}]
+    )
+    adj = store.write_unit(
+        batch_id="b-half", task_id="t-half", task_type="bars.range",
+        executor="tushare.bars.range", source="tushare", market=MARKET,
+        dataset=DATASET_BARS, unit_key="2025-01-02", kind=KIND_ADJ,
+        df=adj_df, params_snapshot={},
+    )
+    for name in (bars.name, adj.name):
+        store.mark_unit_status(DATASET_BARS, MARKET, "b-half", name, VALIDATED)
+    # 只提交 bars 单元（模拟跨批次复用提交场景后，adj 仍 validated）
+    store.commit_units(DATASET_BARS, MARKET, [(bars, KIND_BARS)], source="tushare",
+                       currency="CNY", vol_unit="手", amount_unit="千元")
+    # 手工把 bars 标 applied（正常由 commit 做，这里直接重标触发批次表同步）
+    store.mark_unit_status(DATASET_BARS, MARKET, "b-half", bars.name, APPLIED)
+    row = db.query_one("SELECT * FROM staging_batch WHERE batch_id='b-half'")
+    assert row["status"] == VALIDATED
+
+
+def test_validated_incremental_cleaned_after_watermark(tmp_path):
+    """bars validated 孤儿清理：unit_key ≤ 水位的 incremental validated 可清
+    （复用窗口从水位+1 起，不会再被复用）；> 水位的保留；无水位一律保留。"""
+    db, repo, store = make_store(tmp_path)
+    csv = store.write_unit(
+        batch_id="b-orphan", task_id="t-orphan", task_type="bars.incremental",
+        executor="tushare.bars.incremental", source="tushare", market=MARKET,
+        dataset=DATASET_BARS, unit_key="2025-01-02", kind=KIND_BARS,
+        df=_bars_df(), params_snapshot={},
+    )
+    store.mark_unit_status(DATASET_BARS, MARKET, "b-orphan", csv.name, VALIDATED)
+
+    # 无水位：保留（重跑可能复用）
+    removed = store.cleanup(30, {MARKET: None})
+    assert removed == 0
+    assert csv.exists()
+
+    # 水位已覆盖该交易日：可清（未来增量窗口从水位+1 起，复用不到它）
+    removed = store.cleanup(30, {MARKET: "2025-01-05"})
+    assert removed == 1
+    assert not csv.exists()
+    assert db.query_one("SELECT * FROM staging_batch WHERE batch_id='b-orphan'") is None
+
+
+def test_validated_range_cleaned_after_retention(tmp_path):
+    """range validated 从不参与复用（复用仅 incremental 分支）：超保留期即清，
+    未过保留期保留。"""
+    db, repo, store = make_store(tmp_path)
+    csv = store.write_unit(
+        batch_id="b-range-v", task_id="t-range-v", task_type="bars.range",
+        executor="tushare.bars.range", source="tushare", market=MARKET,
+        dataset=DATASET_BARS, unit_key="2025-01-02", kind=KIND_BARS,
+        df=_bars_df(), params_snapshot={},
+    )
+    store.mark_unit_status(DATASET_BARS, MARKET, "b-range-v", csv.name, VALIDATED)
+    # 有水位且已覆盖：range validated 不看水位，未过保留期仍保留
+    assert store.cleanup(30, {MARKET: "2025-01-05"}) == 0
+    # 把批次 created_at 拨回 40 天前（manifest 与登记行）
+    manifest = store._load_manifest(DATASET_BARS, MARKET, "b-range-v")
+    manifest["created_at"] = "2025-01-01T00:00:00"
+    store._save_manifest(DATASET_BARS, MARKET, "b-range-v", manifest)
+    db.execute("UPDATE staging_batch SET created_at='2025-01-01T00:00:00' WHERE batch_id='b-range-v'")
+    removed = store.cleanup(30, {MARKET: "2025-01-05"})
+    assert removed == 1
+
+
+def test_reusable_units_prefers_newest_batch(tmp_path):
+    """同 (unit_key, kind) 多个遗留批次：按 created_at 新者优先，不再依赖 uuid 字典序。"""
+    db, repo, store = make_store(tmp_path)
+    symbols = {"600519.SH"}
+
+    def make_batch(batch_id, created_at):
+        csv = store.write_unit(
+            batch_id=batch_id, task_id=batch_id, task_type="bars.incremental",
+            executor="tushare.bars.incremental", source="tushare", market=MARKET,
+            dataset=DATASET_BARS, unit_key="2025-01-02", kind=KIND_BARS,
+            df=_bars_df(), params_snapshot={}, target_symbols=symbols,
+        )
+        manifest = store._load_manifest(DATASET_BARS, MARKET, batch_id)
+        manifest["created_at"] = created_at
+        store._save_manifest(DATASET_BARS, MARKET, batch_id, manifest)
+        store.mark_unit_status(DATASET_BARS, MARKET, batch_id, csv.name, VALIDATED)
+        return csv
+
+    make_batch("b-old", "2025-01-01T00:00:00")
+    make_batch("b-new", "2025-01-02T00:00:00")
+    units = store.reusable_units(
+        DATASET_BARS, MARKET, kinds=(KIND_BARS,),
+        task_type="bars.incremental", executor="tushare.bars.incremental", symbols=symbols,
+    )
+    # reusable_units 返回全部候选；fetcher 按「新者优先」的顺序消费，
+    # 因此首个结果必须是新批次（旧实现按 uuid 字典序，选择不确定）
+    assert [u["batch_id"] for u in units] == ["b-new", "b-old"]
+
+
+def test_cleanup_watermark_filtered_by_dataset(tmp_path):
+    """cleanup_succeeded 只读 bars/WHITELIST 水位：其它 dataset 的水位不参与删除判定。"""
+    db, repo, store = make_store(tmp_path)
+    # 写一个假水位（dataset=meta，未来不应影响 bars 清理）
+    db.execute(
+        "INSERT INTO sync_state(market, dataset, scope, last_trade_date) VALUES(?, 'meta', 'WHITELIST', ?)",
+        (MARKET, "2025-01-05"),
+    )
+    csv = store.write_unit(
+        batch_id="b-wm", task_id="t-wm", task_type="bars.incremental",
+        executor="tushare.bars.incremental", source="tushare", market=MARKET,
+        dataset=DATASET_BARS, unit_key="2025-01-02", kind=KIND_BARS,
+        df=_bars_df(), params_snapshot={},
+    )
+    store.mark_unit_status(DATASET_BARS, MARKET, "b-wm", csv.name, APPLIED)
+    # meta 水位存在但 bars 水位为空 → incremental applied 无水位必须保留（I-12）
+    removed = store.cleanup_succeeded(30)
+    assert removed == 0
+    assert csv.exists()
+
+
+def test_remove_batch_dir_deletes_row_before_dir(tmp_path, monkeypatch):
+    """删行先行（本轮 #17）：目录删除失败（如 Windows 文件占用）时登记行已清，
+    不留永久孤儿行；顺序反过来会让孤儿行永远无消费方。"""
+    import yafip.data.staging as staging_mod
+
+    db, repo, store = make_store(tmp_path)
+    csv = store.write_unit(
+        batch_id="b-rm", task_id="t-rm", task_type="bars.range",
+        executor="tushare.bars.range", source="tushare", market=MARKET,
+        dataset=DATASET_BARS, unit_key="2025-01-02", kind=KIND_BARS,
+        df=_bars_df(), params_snapshot={},
+    )
+
+    def busy(path, *args, **kwargs):
+        raise RuntimeError("目录被占用")
+
+    monkeypatch.setattr(staging_mod.shutil, "rmtree", busy)
+    with pytest.raises(RuntimeError):
+        store._remove_batch_dir(store._batch_dir(DATASET_BARS, MARKET, "b-rm"))
+    assert db.query_one("SELECT * FROM staging_batch WHERE batch_id='b-rm'") is None

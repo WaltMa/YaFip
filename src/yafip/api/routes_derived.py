@@ -217,7 +217,15 @@ def delete_profile(identifier: str, request: Request):
 @router.post("/rebuild")
 def rebuild(request: Request, body: dict[str, Any] | None = None):
     ctx = get_ctx(request)
-    return ok({"task_id": ctx.data.create_derived_rebuild(body)})
+    task_id = ctx.data.create_derived_rebuild(body)
+    # derived.rebuild 整库重写派生层（DELETE+重写），属危险操作，必须留审计
+    payload = body or {}
+    ctx.audit.write(
+        "derived.rebuild.submit",
+        str(payload.get("market") or "all"),
+        f"scope={payload.get('scope') or 'all'} symbols={len(payload.get('symbols') or [])}",
+    )
+    return ok({"task_id": task_id})
 
 
 @router.get("/state")

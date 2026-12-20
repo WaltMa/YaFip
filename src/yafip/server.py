@@ -89,8 +89,8 @@ def build_context(root: Path) -> AppContext:
     tasks = TaskCenter(db, sse, config=config)
     audit = AuditService(db)
     source = TushareSource(repo, config)
-    akshare_source = AkshareSource()
-    whitelist = WhitelistService(db, repo, config, audit, source)
+    akshare_source = AkshareSource(config)
+    whitelist = WhitelistService(db, repo, config, audit)
 
     staging = StagingStore(root, db, repo, AuditService(db))
     # 任务成功后自动清理过程文件：保留失败/杀死任务的暂存供断点续传，

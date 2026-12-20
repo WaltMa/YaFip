@@ -1,45 +1,21 @@
 from __future__ import annotations
 
-from urllib.parse import urlsplit
-
 from fastapi import APIRouter, Request
 from pydantic import BaseModel
 
 from yafip.api.deps import get_ctx
 from yafip.api.responses import ApiError, ok
+from yafip.data.base import api_url_violation as _api_url_violation_impl
 from yafip.data.registry import SOURCES, SourceMeta, get_source
 
 router = APIRouter(prefix="/api/datasources", tags=["datasource"])
 
-_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
-
 
 def _validate_api_url(url: str | None) -> None:
-    """api_url 白名单：仅 https 或本机 http 调试地址。
-
-    token 会随请求发送到该地址——明文 http 到任意远程主机会导致 token 被
-    重定向窃取（攻击者只需把 api_url 改成自己的服务器再等一次抓取）。
-    """
-    text = str(url or "").strip()
-    if not text:
-        return
-    try:
-        parts = urlsplit(text if "://" in text else "https://" + text)
-    except ValueError:
-        raise ApiError("api_url 不是合法 URL", "1002", 400) from None
-    scheme = (parts.scheme or "https").lower()
-    hostname = (parts.hostname or "").lower()
-    if not hostname:
-        raise ApiError("api_url 缺少主机名", "1002", 400)
-    if scheme == "https":
-        return  # 官方 / 自定义 https 网关均可（token 走 TLS）
-    if scheme == "http" and hostname in _LOCAL_HOSTS:
-        return  # 本机调试网关
-    raise ApiError(
-        "api_url 仅允许 https（或本机 http://127.0.0.1 调试地址），防止 token 被明文发送到远程主机",
-        "1002",
-        400,
-    )
+    """api_url 白名单（I-20）：规则实现在 data/base.py，读取侧复用同一函数。"""
+    reason = _api_url_violation_impl(url)
+    if reason is not None:
+        raise ApiError(reason, "1002", 400)
 
 
 def _mask(token: str | None) -> str:

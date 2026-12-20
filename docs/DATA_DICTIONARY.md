@@ -121,12 +121,14 @@ CN_A 手工新增门禁见 `docs/INVARIANTS.md` I-23。
 | `file_path` | staging 单元文件路径（CSV + `manifest.json`） |
 | `rows` | 登记行数 |
 | `checksum` | 文件校验和 |
-| `status` | 状态机：`created` → `validated` → `applied`；异常为 `failed`（I-01/I-10） |
-| `validated_at` / `applied_at` | 校验/提交时间；`applied` 在 DB COMMIT **成功之后**标记（I-18） |
-| `error` | 失败原因 |
+| `status` | 从 manifest 单元状态推导：全 `applied` → `applied`；任一 `failed` → `failed`；含 `applied`/`validated` 混合 → `validated`（最保守）；否则 `created` |
+| `validated_at` / `applied_at` | 单元校验/提交时间（取批次内最大值；`applied` 在 DB COMMIT **成功之后**标记，I-18） |
+| `error` | 任一 `failed` 单元的失败原因 |
 | `created_at` | 创建时间 |
 
-复用规则见 `docs/INVARIANTS.md` I-11；含 `failed_symbols` 的单元不完整、禁止复用（重跑强制重抓）。VALIDATED 单元 kill 后重跑必须复用，不要手工删 staging。
+消费方：`GET /api/tasks/{id}` 响应附 `staging_batches`，任务详情页展示「Staging 批次」卡片。
+
+复用规则见 `docs/INVARIANTS.md` I-11；含 `failed_symbols` 的单元不完整、禁止复用（重跑强制重抓）。VALIDATED 单元 kill 后重跑必须复用，不要手工删 staging；清理规则（含 bars validated 的水位/保留期边界）见 I-12。
 
 ### `task` / `task_log` / `data_quality_issue` — 任务与质量
 

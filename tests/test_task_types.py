@@ -21,7 +21,7 @@ def make_handlers(tmp_path):
     repo = Repository(db)
     audit = AuditService(db)
     source = FakeSource()
-    whitelist = WhitelistService(db, repo, config, audit, source)
+    whitelist = WhitelistService(db, repo, config, audit)
     seed_calendar(db, MARKET)
     staging = StagingStore(tmp_path, db, repo)
     fetcher = Fetcher(db, repo, config, source, whitelist, staging)
@@ -75,7 +75,7 @@ def test_meta_classifies_asset_types(tmp_path):
     repo = Repository(db)
     audit = AuditService(db)
     source = ClassifySource()
-    whitelist = WhitelistService(db, repo, config, audit, source)
+    whitelist = WhitelistService(db, repo, config, audit)
     seed_calendar(db, MARKET)
     staging = StagingStore(tmp_path, db, repo)
     handlers = build_task_handlers(
@@ -97,7 +97,7 @@ def test_bars_range_handler_does_not_touch_watermark(tmp_path):
     from yafip.data.whitelist import WhitelistService
 
     config = ConfigService(db)
-    whitelist = WhitelistService(db, repo, config, AuditService(db), FakeSource())
+    whitelist = WhitelistService(db, repo, config, AuditService(db))
     whitelist.add_member(MARKET, "600519.SH")
 
     result = handlers["tasks.bars_range"](

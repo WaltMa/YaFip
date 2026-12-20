@@ -205,3 +205,43 @@ def test_unhandled_error_returns_json_500():
         assert body["code"] == 9999
         assert body["data"] is None
         assert "RuntimeError" in body["message"]
+
+
+def test_vacuum_conflicts_with_active_task(tmp_path):
+    """vacuum 与运行中任务互抢写锁：活跃任务存在时 409 拒绝。"""
+    with _client(tmp_path) as client:
+        # 直接落一个 RUNNING 任务行模拟活跃任务（不经 TaskCenter 启动线程）
+        ctx = client.app.state.ctx
+        ctx.db.execute(
+            "INSERT INTO task(id, task_type, executor, market, source, lock_key, params, handler, "
+            "status, progress, created_at) VALUES('t-running', 'bars.incremental', 'tushare.bars.incremental', "
+            "'CN_A', 'manual', 'bars.incremental:CN_A', '{}', 'tasks.bars_incremental', 'RUNNING', 0, ?)",
+            (_iso(0),),
+        )
+        resp = client.post("/api/system/vacuum")
+        assert resp.status_code == 409
+        assert "运行中/排队任务" in resp.json()["message"]
+
+
+def test_cleanup_purges_expired_audit_log(tmp_path):
+    """audit_log 随 /system/cleanup 按同一保留期清理（否则只增不减）。"""
+    with _client(tmp_path) as client:
+        ctx = client.app.state.ctx
+        ctx.db.execute(
+            "INSERT INTO audit_log(ts, actor, action, target, detail) VALUES(?, 'ui', 'old.action', 'x', 'y')",
+            (_iso(400),),
+        )
+        ctx.db.execute(
+            "INSERT INTO audit_log(ts, actor, action, target, detail) VALUES(?, 'ui', 'new.action', 'x', 'y')",
+            (_iso(1),),
+        )
+        resp = client.post("/api/system/cleanup")
+        assert resp.status_code == 200
+        data = resp.json()["data"]
+        assert data["deleted_audit"] >= 1
+        remaining = {
+            str(r["action"])
+            for r in ctx.db.query("SELECT action FROM audit_log")
+        }
+        assert "old.action" not in remaining
+        assert "new.action" in remaining

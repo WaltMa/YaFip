@@ -20,8 +20,10 @@ from yafip.data.base import (
     TokenInvalid,
 )
 from yafip.data.repository import Repository
+from yafip.data import rate_limit as rl_mod
 from yafip.data import tushare_source as ts_mod
-from yafip.data.tushare_source import RateLimiter, TushareSource
+from yafip.data.rate_limit import RateLimiter
+from yafip.data.tushare_source import TushareSource
 
 
 class FakePro:
@@ -82,6 +84,7 @@ class FakeClock:
 def silence_sleep(monkeypatch):
     clock = FakeClock()
     monkeypatch.setattr(ts_mod, "time", clock)
+    monkeypatch.setattr(rl_mod, "time", clock)  # RateLimiter 已提取到共享模块
     return clock
 
 
@@ -423,3 +426,16 @@ def test_connection_reports_token_success_and_failure(tmp_path, monkeypatch):
     result = source.test_connection()
     assert result["ok"] is False and "连接失败" in result["steps"][0]["message"]
     db.close_all()
+
+
+def test_pro_rejects_insecure_api_url_from_db(tmp_path):
+    """读取侧防御深度（I-20）：绕过保存校验落库的明文 http 远程地址，
+    _pro 必须 fail-closed 拒绝（不回退、不发请求）。"""
+    db, config, repo, source = make_source(tmp_path)
+    with db.tx() as conn:
+        conn.execute(
+            "INSERT INTO app_config(key, value, updated_at) VALUES('datasource.tushare.api_url', 'http://evil.example.com', '2025-01-01T00:00:00') "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        )
+    with pytest.raises(FatalDataSourceError, match="api_url 配置不安全"):
+        source._pro()

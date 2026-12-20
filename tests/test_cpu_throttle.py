@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import time
 
+import pytest
+
 from conftest import make_db
 
 from yafip.core.sse import SSEBroker
@@ -66,3 +68,21 @@ def test_throttle_sleep_duty_cycle(monkeypatch):
     ctx2 = TaskContext(center2, "t2", FakeToken())  # type: ignore[arg-type]
     ctx2.checkpoint()
     assert abs(sleeps2[0] - 0.19) < 1e-9
+
+
+def test_cpu_ratio_config_takes_effect_dynamically(tmp_path):
+    """cpu_ratio / cpu_budget_ratio 动态读 config：保存后运行中任务即时生效。"""
+    from conftest import make_db
+
+    from yafip.config import ConfigService
+    from yafip.core.sse import SSEBroker
+    from yafip.core.task_center import TaskCenter
+
+    db = make_db(tmp_path)
+    config = ConfigService(db)
+    config.set_many({"task.cpu_ratio": "0.10", "task.cpu_budget_ratio": "0.50"})
+    center = TaskCenter(db, SSEBroker(), config=config)
+    assert center.current_budget() == pytest.approx(0.10)
+    config.set_many({"task.cpu_ratio": "0.02"})
+    assert center.current_budget() == pytest.approx(0.02)
+    db.close_all()

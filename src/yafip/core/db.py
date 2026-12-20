@@ -142,7 +142,17 @@ class Database:
                 pass
             raise
         else:
-            conn.execute("COMMIT")
+            try:
+                conn.execute("COMMIT")
+            except sqlite3.Error:
+                # COMMIT 失败（磁盘满 / IO 错误）时事务仍处于打开状态：
+                # 必须尽力回滚，否则同线程后续写全部汇入这个幽灵事务，
+                # 下一次 tx() 还会因 in_transaction=True 被误当嵌套事务复用。
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
 
     # -- 维护 ---------------------------------------------------------------
     def file_size(self) -> int:

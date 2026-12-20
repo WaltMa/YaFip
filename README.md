@@ -75,7 +75,7 @@ uv run python -m yafip.server
 
 - **停止语义**：`stop` 为平滑停止（停止接收新任务、等待运行中任务结束后退出）；`stop --force` 取消运行中任务尽快退出（超时兜底）。
 - **限频**：tushare 服务端限频惩罚（短时间高频触发会压到 1 次/分钟甚至 1 次/小时）——首次全量前静置约 1 小时；协商出的真实限额不被配置覆盖。akshare 港美股走 Sina（东财接口会触发 IP 限流）。
-- **staging 清理**：任务成功后自动清理一次（读水位，回调失败仅记日志不影响任务状态）；也可手动 `/api/system/cleanup`。按 `staging.retention_days=30` 清理；规则——incremental 已提交且水位未覆盖其交易日的文件保留，range 已提交即清，校验未提交（validated）保留供续传。
+- **staging 清理**：任务成功后自动清理一次（读水位，回调失败仅记日志不影响任务状态）；也可手动 `/api/system/cleanup`。按 `staging.retention_days=30` 清理；规则——已提交（applied）文件：incremental 保留到水位覆盖、range 即清；已校验（validated）文件：incremental 保留到水位覆盖（覆盖后不再可能复用）、range 超保留期清理（range 从不参与复用）、无水位一律保留供续传。
 - **交易日历补缺**：规划时只补齐窗口内的日历空洞；水位推进前有密度守卫（数据照常入库但不推进水位，任务结果 `message` 提示「日历疑似空洞，水位未推进」）；规则详见 `docs/INVARIANTS.md` I-22。
 - **断点续传**：任务被杀/失败后重跑自动复用 staging 文件（按任务类型/执行器/标的集合隔离），不重复请求数据源。
 - **旧库**：user_version<10 的旧库启动即报错并提示归档到 `data/archive/`；归档后重启建全新库，token 需在页面重新录入。

@@ -9,7 +9,6 @@ from __future__ import annotations
 import re
 import threading
 import time
-from collections import deque
 from datetime import date, timedelta
 from typing import Any, Callable
 
@@ -26,10 +25,12 @@ from yafip.data.base import (
     DataSourceError,
     FatalDataSourceError,
     TokenInvalid,
+    api_url_violation,
     ensure_columns,
     normalize_date,
     to_tushare_date,
 )
+from yafip.data.rate_limit import RateLimiter
 from yafip.data.repository import Repository
 
 FATAL_HINTS = (
@@ -49,52 +50,6 @@ META_INTERFACES = {"trade_cal", "stock_basic"}
 RATE_LIMIT_WAIT_MAX = 180.0
 # tushare 库默认地址是明文 http（token 随请求体发送）；必须无条件显式覆盖为 https
 DEFAULT_API_URL = "https://api.tushare.pro/dataapi"
-
-
-class RateLimiter:
-    """滑动窗口限速：每个窗口最多 n 次。"""
-
-    def __init__(self, limit: int, window_sec: float = 60.0):
-        self.limit = max(1, int(limit))
-        self.window_sec = float(window_sec)
-        self._times: deque[float] = deque()
-        self._lock = threading.Lock()
-
-    def set_rate(self, limit: int, window_sec: float = 60.0) -> None:
-        with self._lock:
-            self.limit = max(1, int(limit))
-            self.window_sec = float(window_sec)
-
-    def wait_seconds(self) -> float:
-        with self._lock:
-            now = time.monotonic()
-            while self._times and now - self._times[0] >= self.window_sec:
-                self._times.popleft()
-            if len(self._times) < self.limit:
-                return 0.0
-            return max(0.0, self.window_sec - (now - self._times[0]))
-
-    def try_acquire(self) -> bool:
-        with self._lock:
-            now = time.monotonic()
-            while self._times and now - self._times[0] >= self.window_sec:
-                self._times.popleft()
-            if len(self._times) >= self.limit:
-                return False
-            self._times.append(now)
-            return True
-
-    def acquire(self) -> None:
-        while True:
-            with self._lock:
-                now = time.monotonic()
-                while self._times and now - self._times[0] >= self.window_sec:
-                    self._times.popleft()
-                if len(self._times) < self.limit:
-                    self._times.append(now)
-                    return
-                wait = self.window_sec - (now - self._times[0]) + 0.01
-            time.sleep(min(max(wait, 0.05), 5.0))
 
 
 class TushareSource(DataSource):
@@ -123,6 +78,11 @@ class TushareSource(DataSource):
         api_url = str(row.get("api_url") or "").strip()
         if not token:
             raise TokenInvalid("未配置 tushare token，请在「数据源配置」页录入")
+        # 读取侧防御深度（I-20）：绕过保存校验落库的脏值（直改库/历史遗留）
+        # 不得让 token 明文发往远程 http。fail-closed，不回退明文。
+        violation = api_url_violation(api_url)
+        if violation is not None:
+            raise FatalDataSourceError(f"tushare api_url 配置不安全（请在「数据源配置」页修正）：{violation}")
         with self._lock:
             if self._client is None or token != self._token or api_url != self._api_url:
                 import tushare as ts

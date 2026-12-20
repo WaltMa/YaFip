@@ -83,7 +83,7 @@ def test_real_meta_chain_via_handlers(tmp_path):
     audit = AuditService(db)
     source = TushareSource(repo, config)
     repo.save_datasource("tushare", token=TOKEN)
-    whitelist = WhitelistService(db, repo, config, audit, source)
+    whitelist = WhitelistService(db, repo, config, audit)
     staging = StagingStore(tmp_path, db, repo)
     handlers = build_task_handlers(
         config=config, repo=repo, source=source, staging=staging,

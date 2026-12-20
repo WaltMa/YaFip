@@ -23,7 +23,7 @@ def build(tmp_path):
     repo = Repository(db)
     audit = AuditService(db)
     source = FakeSource()
-    whitelist = WhitelistService(db, repo, config, audit, source)
+    whitelist = WhitelistService(db, repo, config, audit)
     for code in FakeSource.STOCKS:
         whitelist.add_member(MARKET, code)
     seed_calendar(db, MARKET)
@@ -36,7 +36,7 @@ def test_empty_whitelist_blocks_fetch(tmp_path):
     db = make_db(tmp_path)
     config = ConfigService(db)
     repo = Repository(db)
-    whitelist = WhitelistService(db, repo, config, AuditService(db), FakeSource())
+    whitelist = WhitelistService(db, repo, config, AuditService(db))
     seed_calendar(db, MARKET)
     fetcher = Fetcher(db, repo, config, FakeSource(), whitelist, StagingStore(tmp_path, db, repo))
     with pytest.raises(WhitelistError):
@@ -959,3 +959,178 @@ def test_watermark_density_guard_all_reuse_branch(tmp_path, monkeypatch):
     assert set_calls == []
     assert result["watermark_advanced"] is False
     assert "日历疑似空洞" in result["message"]
+
+
+class FakeWindowSource(FakeSource):
+    """symbol-centric 形态：get_daily_window 一次返回窗口内全部日线。
+
+    记录每次调用的窗口与标的批，验证请求数从「天数×标的」降为「标的批数」。
+    """
+
+    name = "fake-window"
+    fetch_unit = "symbol"
+
+    def __init__(self):
+        super().__init__()
+        self.window_calls: list[tuple[str, str, tuple[str, ...]]] = []
+
+    def get_daily_window(self, market, symbols, start, end):
+        self.window_calls.append((start, end, tuple(sorted(symbols))))
+        frames = [self.get_daily(market, day, symbols=list(symbols)) for day in self.OPEN_DATES]
+        frames = [f for f in frames if not f.empty]
+        if not frames:
+            return pd.DataFrame(columns=DAILY_COLUMNS)
+        return pd.concat(frames, ignore_index=True)
+
+
+def build_window(tmp_path):
+    db = make_db(tmp_path)
+    config = ConfigService(db)
+    repo = Repository(db)
+    audit = AuditService(db)
+    source = FakeWindowSource()
+    whitelist = WhitelistService(db, repo, config, audit)
+    for code in FakeSource.STOCKS:
+        whitelist.add_member(MARKET, code)
+    seed_calendar(db, MARKET)
+    staging = StagingStore(tmp_path, db, repo)
+    fetcher = Fetcher(db, repo, config, source, whitelist, staging)
+    return db, config, repo, whitelist, fetcher, source
+
+
+def test_symbol_centric_window_fetch(tmp_path):
+    """symbol-centric 源走窗口路径：按标的批取数一次，按日写单元，
+    水位/复权/入库语义与 date 源完全一致。"""
+    db, config, repo, whitelist, fetcher, source = build_window(tmp_path)
+    result = fetcher.run(
+        FakeContext("task-win"),
+        {"market": MARKET, "mode": "incremental", "end": "2025-01-06"},
+    )
+    assert result["dates_done"] == 3
+    assert result["dates_failed"] == 0
+    assert result["watermark_advanced"] is True
+    assert repo.bar_count() == 9
+    assert repo.adj_count() == 9
+    # 请求数 = 1 个标的批（3 标的 < SYMBOL_WINDOW_BATCH），而非 3 天 × 3 标的
+    assert len(source.window_calls) == 1
+    assert source.window_calls[0][2] == tuple(sorted(FakeSource.STOCKS))
+    # 前复权口径与 date 源一致（末日因子 2.0）
+    rows = repo.daily_query(MARKET, "600519.SH", "2025-01-02", "2025-01-02", price_type="qfq")
+    assert rows[0]["close"] == 5.25
+
+    # 增量复用：模拟水位回退后重扫，全窗口复用（单元已 applied），不再发窗口请求
+    repo.set_sync_state(MARKET, None)
+    second = fetcher.run(
+        FakeContext("task-win-2"),
+        {"market": MARKET, "mode": "incremental", "end": "2025-01-06"},
+    )
+    assert second["watermark_advanced"] is True
+    assert second["dates_done"] == 0
+    assert second["dates_reused"] == 3
+    assert len(source.window_calls) == 1
+
+
+def test_symbol_centric_failed_symbol_recorded(tmp_path):
+    """窗口路径单标的失败经 attrs 透传：写进任务结果 failed_symbols，
+    含失败标的的单元不被复用（重跑强制重抓）。"""
+    db, config, repo, whitelist, fetcher, source = build_window(tmp_path)
+
+    real_window = source.get_daily_window
+
+    def window_with_failure(market, symbols, start, end):
+        df = real_window(market, symbols, start, end)
+        df.attrs["failed_symbols"] = [{"symbol": "000002.SZ", "error": "返回空"}]
+        return df
+
+    source.get_daily_window = window_with_failure
+    result = fetcher.run(
+        FakeContext("task-win-fail"),
+        {"market": MARKET, "mode": "incremental", "end": "2025-01-06"},
+    )
+    assert result["failed_symbols"] == [{"symbol": "000002.SZ", "error": "返回空"}]
+    assert result["dates_done"] == 3
+    # 单元 manifest 带 failed_symbols：水位回退后重扫不复用，强制重抓
+    repo.set_sync_state(MARKET, None)
+    reused = fetcher.run(
+        FakeContext("task-win-fail-2"),
+        {"market": MARKET, "mode": "incremental", "end": "2025-01-06"},
+    )
+    assert reused["dates_reused"] == 0
+    assert reused["dates_done"] == 3
+
+
+def test_symbol_centric_all_empty_keeps_watermark(tmp_path):
+    """窗口数据全空（全部标的失败）：每天判失败、水位不推进——与 date 源语义一致。"""
+    db, config, repo, whitelist, fetcher, source = build_window(tmp_path)
+
+    source.get_daily_window = lambda market, symbols, start, end: pd.DataFrame(columns=DAILY_COLUMNS)
+    result = fetcher.run(
+        FakeContext("task-win-empty"),
+        {"market": MARKET, "mode": "incremental", "end": "2025-01-06"},
+    )
+    assert result["dates_failed"] == 3
+    assert result["dates_done"] == 0
+    assert result["watermark_advanced"] is False
+    assert repo.sync_state_watermark(MARKET) is None
+
+
+def test_incremental_start_narrows_by_list_date_after_range(tmp_path):
+    """无水位即收窄起点：先 range 补过部分历史（bar_count>0、无水位）再跑增量，
+    起点按上市日期收窄，不再从 2003 全窗扫。"""
+    db, config, repo, whitelist, fetcher, source = build_window(tmp_path)
+    # 先对单标的 range 一天：bar_count>0、水位仍为空
+    fetcher.run(
+        FakeContext("t-range"),
+        {"market": MARKET, "mode": "range", "start": "2025-01-02", "end": "2025-01-02",
+         "symbols": ["600519.SH"]},
+    )
+    assert repo.bar_count(MARKET) > 0
+    assert repo.sync_state_watermark(MARKET) is None
+
+    # 元数据齐全（list_date=2025-01-02）→ 增量应收窄起点
+    from datetime import date as _date
+    db.execute(
+        "INSERT INTO instrument(market, symbol, name, asset_type, currency, list_date, source, updated_at) "
+        "VALUES(?, ?, '测试', 'STOCK', 'CNY', '2025-01-02', 'fake', '2025-01-01T00:00:00')",
+        (MARKET, "600519.SH"),
+    )
+    db.execute(
+        "INSERT INTO instrument(market, symbol, name, asset_type, currency, list_date, source, updated_at) "
+        "VALUES(?, ?, '测试', 'STOCK', 'CNY', '2025-01-02', 'fake', '2025-01-01T00:00:00')",
+        (MARKET, "000001.SZ"),
+    )
+    db.execute(
+        "INSERT INTO instrument(market, symbol, name, asset_type, currency, list_date, source, updated_at) "
+        "VALUES(?, ?, '测试', 'STOCK', 'CNY', '2025-01-02', 'fake', '2025-01-01T00:00:00')",
+        (MARKET, "000002.SZ"),
+    )
+    ctx = FakeContext("t-inc")
+    result = fetcher.run(ctx, {"market": MARKET, "mode": "incremental", "end": "2025-01-06"})
+    assert result["dates_done"] == 3
+    assert any("按上市日期收窄增量起点" in message for _level, message in ctx.logs)
+
+
+def test_zero_hit_circuit_breaker_aborts_early(tmp_path):
+    """断路器：白名单含源不覆盖标的且逐日同因失败时，连续 3 天即提前终止，
+    不再扫完整窗（原实现会打满全部请求才 FAILED）。"""
+    db, config, repo, whitelist, fetcher = build(tmp_path)
+    source = fetcher.source
+    calls = {"n": 0}
+
+    def stranger_daily(market, trade_date, symbols=None):
+        calls["n"] += 1
+        # 源返回数据但不含任何白名单标的（模拟白名单含源不覆盖的代码段）
+        return pd.DataFrame(
+            [
+                {"ts_code": "999999.SH", "trade_date": trade_date, "open": 10.0, "high": 11.0,
+                 "low": 9.0, "close": 10.5, "pre_close": 10.0, "change": 0.5, "pct_chg": 5.0,
+                 "vol": 1000.0, "amount": 10500.0}
+            ],
+            columns=DAILY_COLUMNS,
+        )
+
+    source.get_daily = stranger_daily
+    with pytest.raises(Exception, match="连续 3 个交易日因同一原因失败"):
+        fetcher.run(FakeContext("t-circuit"), {"market": MARKET, "mode": "incremental", "end": "2025-01-06"})
+    # 3 天即断路，而不是打满 3 个日历请求后继续
+    assert calls["n"] == 3

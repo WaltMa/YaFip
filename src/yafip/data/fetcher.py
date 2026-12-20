@@ -38,6 +38,12 @@ MAX_FAILED_DETAIL = 100
 # 开市日相邻间隔超过该自然日数视为可疑空洞（长假 + 余量）；
 # 更小空洞与休市不可区分，靠质量扫描 missing_days 兜底。
 MAX_CAL_GAP_DAYS = 31
+# symbol-centric 源（fetch_unit="symbol"）按标的分批取窗口数据：
+# 每批标的数——批间 checkpoint 保证取消响应，批大小控制单次内存峰值。
+SYMBOL_WINDOW_BATCH = 50
+# 连续同因失败断路器：白名单含源不覆盖标的且无水位时，逐日失败会扫完整窗
+# （CN_A 约 5600 次请求）才 FAILED；连续 N 天同一签名即提前终止。
+FAIL_FAST_CONSECUTIVE = 3
 
 
 class FetchParamError(ValueError):
@@ -154,41 +160,125 @@ class Fetcher:
         total_symbol_failed: dict[str, str] = {}  # symbol → 最近一次失败原因
         total = len(fetch_dates)
 
-        for index, trade_date in enumerate(fetch_dates):
-            ctx.checkpoint()
-            outcome, unit_list, n_daily, n_adj, n_filtered, error, symbol_failed = self._process_unit(
-                ctx, market, trade_date, codes, batch_id, task_type, executor_name
-            )
-            if symbol_failed:
-                # akshare 单标的失败：不阻断整日，但必须写进任务日志与结果（否则缺失静默永久化）
-                ctx.log(
-                    "ERROR",
-                    f"{trade_date} 部分失败 {len(symbol_failed)} 个标的："
-                    + "; ".join(f"{f['symbol']}（{f['error']}）" for f in symbol_failed),
-                )
-                for f in symbol_failed:
+        symbol_centric = getattr(self.source, "fetch_unit", "date") == "symbol"
+        if symbol_centric:
+            # symbol-centric 源（akshare/Sina）：按标的分批拉窗口数据一次，
+            # 内存中按日切分后走与 date 源相同的写单元/校验路径。
+            # 请求数从「窗口天数 × 标的数」降为「标的数」。
+            any_window_rows = False
+            for offset in range(0, len(sorted(codes)), SYMBOL_WINDOW_BATCH):
+                ctx.checkpoint()
+                chunk = sorted(codes)[offset : offset + SYMBOL_WINDOW_BATCH]
+                window_daily = self.source.get_daily_window(market, chunk, start, end)
+                chunk_failed = list((window_daily.attrs or {}).get("failed_symbols") or [])
+                for f in chunk_failed:
                     total_symbol_failed[f["symbol"]] = f["error"]
-            if outcome == "done":
-                done += 1
-                rows_daily += n_daily
-                rows_adj += n_adj
-                filtered += n_filtered
-                pending_units.extend(unit_list)
-            else:
-                failed += 1
-                # 失败路径不带可提交单元：adj 失败已把 bars 标 failed（整日回退），
-                # 本次零入库、不推水位；下次增量从原水位重扫重抓整日
-                if len(failed_units) < MAX_FAILED_DETAIL:
-                    failed_units.append({"trade_date": trade_date, "error": error})
-                ctx.log("ERROR", f"{trade_date} 抓取失败：{error}")
-
-            if index % 20 == 0 or index == total - 1:
-                ctx.progress(
-                    20 + 65 * (index + 1) / total,
-                    f"抓取 {trade_date}",
-                    f"完成 {done} / 失败 {failed}",
+                if chunk_failed:
+                    ctx.log(
+                        "ERROR",
+                        "部分标的失败（已跳过，不阻断整窗）："
+                        + "; ".join(f"{f['symbol']}（{f['error']}）" for f in chunk_failed),
+                    )
+                if window_daily is None or window_daily.empty:
+                    continue
+                any_window_rows = True
+                by_date: dict[str, pd.DataFrame] = {}
+                for day, group in window_daily.groupby("trade_date"):
+                    by_date[str(day)] = group
+                for trade_date in fetch_dates:
+                    daily = by_date.get(trade_date)
+                    if daily is None or daily.empty:
+                        # 该日批内无任何数据：与 date 源的空结果一致按失败处理
+                        failed += 1
+                        if len(failed_units) < MAX_FAILED_DETAIL:
+                            failed_units.append(
+                                {"trade_date": trade_date, "error": "窗口数据中无该交易日（未发布或源缺失）"}
+                            )
+                        continue
+                    outcome, unit_list, n_daily, n_adj, n_filtered, error, _ = self._write_and_validate_unit(
+                        ctx, market, trade_date, codes, batch_id, task_type, executor_name,
+                        daily, None, chunk_failed,
+                    )
+                    if outcome == "done":
+                        done += 1
+                        rows_daily += n_daily
+                        rows_adj += n_adj
+                        filtered += n_filtered
+                        pending_units.extend(unit_list)
+                    else:
+                        failed += 1
+                        if len(failed_units) < MAX_FAILED_DETAIL:
+                            failed_units.append({"trade_date": trade_date, "error": error})
+                        ctx.log("ERROR", f"{trade_date} 写入失败：{error}")
+                    if (done + failed) % 20 == 0 or done + failed == total:
+                        ctx.progress(
+                            20 + 65 * (done + failed) / total,
+                            f"入库 {trade_date}",
+                            f"完成 {done} / 失败 {failed}",
+                        )
+            if not any_window_rows and fetch_dates:
+                # 全部标的失败/源不可用：与 date 源语义对齐——每天判失败，
+                # 不推水位（否则空窗口成功会越过未抓取区间）
+                for trade_date in fetch_dates:
+                    failed += 1
+                    if len(failed_units) < MAX_FAILED_DETAIL:
+                        failed_units.append(
+                            {"trade_date": trade_date, "error": "窗口数据为空（全部标的失败或源不可用）"}
+                        )
+                ctx.log("ERROR", f"窗口 {start}~{end} 无任何数据（{len(total_symbol_failed)} 个标的失败）")
+        else:
+            consecutive_fail_sig: str | None = None
+            consecutive_fail_count = 0
+            for index, trade_date in enumerate(fetch_dates):
+                ctx.checkpoint()
+                outcome, unit_list, n_daily, n_adj, n_filtered, error, symbol_failed = self._process_unit(
+                    ctx, market, trade_date, codes, batch_id, task_type, executor_name
                 )
-                ctx.log("INFO", f"进度 {index + 1}/{total}：{trade_date}，完成 {done}，失败 {failed}")
+                if symbol_failed:
+                    # akshare 单标的失败：不阻断整日，但必须写进任务日志与结果（否则缺失静默永久化）
+                    ctx.log(
+                        "ERROR",
+                        f"{trade_date} 部分失败 {len(symbol_failed)} 个标的："
+                        + "; ".join(f"{f['symbol']}（{f['error']}）" for f in symbol_failed),
+                    )
+                    for f in symbol_failed:
+                        total_symbol_failed[f["symbol"]] = f["error"]
+                if outcome == "done":
+                    done += 1
+                    rows_daily += n_daily
+                    rows_adj += n_adj
+                    filtered += n_filtered
+                    pending_units.extend(unit_list)
+                    consecutive_fail_sig = None
+                    consecutive_fail_count = 0
+                else:
+                    failed += 1
+                    # 失败路径不带可提交单元：adj 失败已把 bars 标 failed（整日回退），
+                    # 本次零入库、不推水位；下次增量从原水位重扫重抓整日
+                    if len(failed_units) < MAX_FAILED_DETAIL:
+                        failed_units.append({"trade_date": trade_date, "error": error})
+                    ctx.log("ERROR", f"{trade_date} 抓取失败：{error}")
+                    # 断路器：白名单含源不覆盖标的 + 无水位时，逐日失败会扫完整窗才 FAILED
+                    signature = "zero-hit" if "0 命中目标集合" in (error or "") else (error or "")[:40]
+                    if signature == consecutive_fail_sig:
+                        consecutive_fail_count += 1
+                    else:
+                        consecutive_fail_sig = signature
+                        consecutive_fail_count = 1
+                    if consecutive_fail_count >= FAIL_FAST_CONSECUTIVE:
+                        raise FetchParamError(
+                            f"连续 {consecutive_fail_count} 个交易日因同一原因失败，已提前终止（最后错误：{error}）。"
+                            "请检查白名单与数据源覆盖：缺元数据请先运行 meta.sync_all；"
+                            "源不覆盖的标的请从白名单移除后重跑"
+                        )
+
+                if index % 20 == 0 or index == total - 1:
+                    ctx.progress(
+                        20 + 65 * (index + 1) / total,
+                        f"抓取 {trade_date}",
+                        f"完成 {done} / 失败 {failed}",
+                    )
+                    ctx.log("INFO", f"进度 {index + 1}/{total}：{trade_date}，完成 {done}，失败 {failed}")
 
         # 整次提交（单事务）：新抓单元 + 复用 validated 单元（跨 batch，）
         all_units = pending_units + reuse_commit
@@ -300,9 +390,10 @@ class Fetcher:
             start = watermark or start_date
             if watermark:
                 start = (date.fromisoformat(start) + timedelta(days=1)).isoformat()
-            elif self.repo.bar_count(market) == 0:
-                # 首次增量且原始层为空：按上市日期收窄起点。否则 2003 年起上市前的
-                # 每个交易日都会“源有数据但 0 命中”，既拖慢首次抓取也会被误判失败。
+            else:
+                # 无水位即尝试按上市日期收窄起点（不要求原始层为空：先 range 补过
+                # 部分历史再跑增量的场景同样适用）。否则 2003 年起上市前的每个交易日
+                # 都会“源有数据但 0 命中”，既拖慢首次抓取也会被误判失败。
                 list_dates = self.repo.instrument_list_dates(market, codes)
                 if codes and all(list_dates.get(code) for code in codes):
                     earliest = min(str(list_dates[code]) for code in codes)
@@ -358,6 +449,7 @@ class Fetcher:
         task_type: str,
         executor_name: str,
     ) -> tuple[str, list[tuple[Any, str]], int, int, int, str | None, list[dict]]:
+        """date 源的日单元：取数（网络 IO）→ 写单元 + 校验。"""
         ctx.checkpoint()
         try:
             daily = self.source.get_daily(market, trade_date, symbols=sorted(codes))
@@ -365,15 +457,41 @@ class Fetcher:
             raise
         except Exception as exc:  # noqa: BLE001 - 单元失败不阻断整体
             return "failed", [], 0, 0, 0, f"{type(exc).__name__}: {exc}", []
+        return self._write_and_validate_unit(
+            ctx, market, trade_date, codes, batch_id, task_type, executor_name, daily
+        )
 
+    def _write_and_validate_unit(
+        self,
+        ctx,
+        market: str,
+        trade_date: str,
+        codes: set[str],
+        batch_id: str,
+        task_type: str,
+        executor_name: str,
+        daily: Any,
+        pre_mapped: list | None = None,
+        pre_failed: list[dict] | None = None,
+    ) -> tuple[str, list[tuple[Any, str]], int, int, int, str | None, list[dict]]:
+        """写单元 + 校验 + adj（纯本地，无网络 IO）；date/symbol 两条抓取路径共用。
+
+        pre_mapped/pre_failed：symbol-centric 路径预先映射过滤/收集的失败清单；
+        date 路径传空，由本方法内部完成映射与失败读取。
+        """
         # akshare 等源把单标的失败挂在结果 attrs 上（部分成功）；读取后透传到任务结果
-        symbol_failed = list((daily.attrs or {}).get("failed_symbols") or [])
+        symbol_failed = pre_failed if pre_failed is not None else list(
+            (daily.attrs or {}).get("failed_symbols") or []
+        )
 
         if daily is None or daily.empty:
             # 全部标的失败 → 空结果：按“当日失败”处理，不产生 failed_symbols（日级语义已覆盖）
             return "failed", [], 0, 0, 0, "daily 返回空结果（当日数据未发布或接口不可用）", []
 
-        daily_mapped, n_filtered = self._map_filter(daily, market, codes)
+        if pre_mapped is not None:
+            daily_mapped, n_filtered = pre_mapped, 0
+        else:
+            daily_mapped, n_filtered = self._map_filter(daily, market, codes)
         if daily_mapped is None or daily_mapped.empty:
             # 源有数据但 0 命中目标集合：分两种情况——
             # 1) 目标标的均已知（instrument 存在或历史落过行情）：上市前/停牌/退市等

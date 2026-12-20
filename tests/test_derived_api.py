@@ -530,3 +530,14 @@ def test_export_before_rebuild_returns_4002(stack):
     seed_series(stack.db, "600519.SH", [10.0, 11.0])
     response = stack.client.get("/api/derived/export", params={"market": "CN_A", "symbols": "600519.SH"})
     assert response.status_code == 404 and response.json()["code"] == 4002
+
+
+def test_rebuild_submit_writes_audit(stack):
+    """derived.rebuild 整库重写派生层，属危险操作：提交必须留审计。"""
+    stack.client.post("/api/derived/rebuild", json={"scope": "market", "market": "CN_A"})
+    rows = stack.db.query(
+        "SELECT action, target, detail FROM audit_log WHERE action='derived.rebuild.submit'"
+    )
+    assert len(rows) == 1
+    assert rows[0]["target"] == "CN_A"
+    assert "scope=market" in rows[0]["detail"]

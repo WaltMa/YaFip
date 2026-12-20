@@ -69,3 +69,31 @@ def test_progress_watermark_view(tmp_path):
     assert payload["watermark"] == "2026-11-13"
     assert payload["whitelist_size"] == 0
     assert "latest_bar_date" in payload
+
+
+def test_daily_response_reports_total_and_truncation(tmp_path):
+    """/api/data/daily 附带 total/has_more：长区间静默截断不再无提示。"""
+    client, db, repo = make_client(tmp_path)
+    for day in ("2025-01-02", "2025-01-03", "2025-01-06"):
+        db.execute(
+            "INSERT INTO bar_daily(market, symbol, trade_date, open, high, low, close, pre_close, "
+            "vol, amount, currency, vol_unit, amount_unit, source) "
+            "VALUES('CN_A', '600519.SH', ?, 10.0, 11.0, 9.0, 10.5, 10.0, 1000.0, 10000.0, 'CNY', '手', '千元', 'fake')",
+            (day,),
+        )
+    resp = client.get(
+        "/api/data/daily",
+        params={"symbol": "600519.SH", "start": "2025-01-01", "end": "2025-01-31", "limit": 2},
+    )
+    data = resp.json()["data"]
+    assert data["total"] == 3
+    assert data["has_more"] is True
+    assert len(data["items"]) == 2
+
+    resp = client.get(
+        "/api/data/daily",
+        params={"symbol": "600519.SH", "start": "2025-01-01", "end": "2025-01-31", "limit": 10},
+    )
+    data = resp.json()["data"]
+    assert data["total"] == 3
+    assert data["has_more"] is False

@@ -10,7 +10,6 @@ dependencies = [
     "pandas>=2.2",
     "tushare>=1.4.6",
     "akshare>=1.16",
-    "six>=1.16",
     "pydantic>=2.8",
 ]
 

@@ -30,6 +30,8 @@ _CN_A_RE = re.compile(r"^\d{6}\.(SH|SZ|BJ)$")
 _HK_RE = re.compile(r"^\d{4,6}\.HK$")
 # 美股：字母/数字/点（ticker），VIX 用 ^VIX 前缀形式
 _US_RE = re.compile(r"^[A-Z0-9.\-^]{1,10}$")
+# 串市场形态（600519.SH / 00700.HK）：US 正则过宽会放行，validate_symbol 显式拒绝
+_CROSS_MARKET_SUFFIX_RE = re.compile(r"^[A-Z0-9]{1,6}\.(SH|SZ|BJ|HK)$")
 
 
 class MarketError(ValueError):
@@ -86,8 +88,11 @@ def validate_symbol(market: str, symbol: str) -> str:
         raise MarketError(f"A 股 symbol 格式应为 600519.SH / 513100.SH / 000688.SH，收到：{symbol}")
     if market == MARKET_HK and not _HK_RE.match(text):
         raise MarketError(f"港股 symbol 格式应为 00700.HK / 800700.HK，收到：{symbol}")
-    if market == MARKET_US and not _US_RE.match(text):
-        raise MarketError(f"美股 symbol 格式应为 AAPL / QQQ / ^VIX，收到：{symbol}")
+    if market == MARKET_US:
+        if _CROSS_MARKET_SUFFIX_RE.match(text):
+            raise MarketError(f"美股 symbol 不应带 A 股/港股交易所后缀：{symbol}")
+        if not _US_RE.match(text):
+            raise MarketError(f"美股 symbol 格式应为 AAPL / QQQ / ^VIX，收到：{symbol}")
     return text
 
 

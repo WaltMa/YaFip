@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import threading
 
+import pytest
+
 import pandas as pd
 
 from conftest import make_db
@@ -60,3 +62,53 @@ def test_concurrent_commits_serialize(tmp_path):
     rows = db.query("SELECT status, COUNT(*) AS n FROM staging_batch GROUP BY status")
     counts = {str(r["status"]): int(r["n"]) for r in rows}
     assert counts == {"applied": 4}
+
+
+def test_tx_commit_failure_rolls_back(tmp_path):
+    """tx() 的 COMMIT 失败必须尽力回滚：否则连接悬挂在打开事务里，
+    同线程后续写汇入幽灵事务、下一次 tx() 被误当嵌套复用。"""
+    import sqlite3
+
+    db = make_db(tmp_path)
+    repo = Repository(db)
+
+    class ExplodingConn:
+        """包一层：首次 COMMIT 抛 OperationalError，其余调用透传。"""
+
+        def __init__(self, conn):
+            self._conn = conn
+            self._commit_calls = 0
+
+        def execute(self, sql, *args, **kwargs):
+            if sql.strip().upper() == "COMMIT":
+                self._commit_calls += 1
+                if self._commit_calls == 1:
+                    raise sqlite3.OperationalError("disk I/O error")
+            return self._conn.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    original_connect = db.connect
+
+    def patched_connect():
+        return ExplodingConn(original_connect())
+
+    db.connect = patched_connect  # type: ignore[method-assign]
+
+    # 第一次 tx：COMMIT 抛错 → 异常向外传播
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        with db.tx() as conn:
+            conn.execute(
+                "INSERT INTO app_config(key, value, updated_at) VALUES('k1','v1','2025-01-01')"
+            )
+
+    db.connect = original_connect  # type: ignore[method-assign]
+
+    # 幽灵事务已回滚：写 'k1' 的行不可见，且连接可正常开新事务并提交
+    assert db.scalar("SELECT COUNT(*) FROM app_config WHERE key='k1'", default=0) == 0
+    with db.tx() as conn:
+        conn.execute(
+            "INSERT INTO app_config(key, value, updated_at) VALUES('k2','v2','2025-01-01')"
+        )
+    assert db.scalar("SELECT COUNT(*) FROM app_config WHERE key='k2'", default=0) == 1

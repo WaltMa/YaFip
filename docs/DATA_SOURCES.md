@@ -9,7 +9,9 @@
 | tushare | CN_A | 需要 | `daily` | `stock_basic`（仅股票） | `trade_cal(SSE)` | `adj_factor` → FACTOR | `daily_basic` → instrument_metric |
 | akshare | HK/US | 无需 | Sina 系列 | `stock_hk_spot_sina` / `stock_us_name_sina` | 由指数日K推导 | 无 → NONE/1.0 | 无（白名单手工） |
 
-akshare 是本地 Python 库（`import akshare as ak` 直接调接口）：没有 token、没有服务端点、没有源级限频概念——配置页对这类源只显示「启用」开关，限频走全局 `fetch.rpm`/`fetch.meta_rpm`。文档里的代理/访问令牌属于另一个项目 AKTools（把 akshare 包装成 HTTP 服务），本项目未使用。源能力标记在 `registry.py` 的 `requires_token` / `supports_api_url` / `supports_rpm`，由 `routes_datasource` 序列化到配置页。
+akshare 是本地 Python 库（`import akshare as ak` 直接调接口）：没有 token、没有服务端点、没有源级限频概念——配置页对这类源只显示「启用」开关，限频走全局 `fetch.rpm`/`fetch.meta_rpm`（每次接口调用前经共享 `rate_limit.RateLimiter` acquire：日 K 走 `fetch.rpm`，元数据/日历走 `fetch.meta_rpm`）。文档里的代理/访问令牌属于另一个项目 AKTools（把 akshare 包装成 HTTP 服务），本项目未使用。源能力标记在 `registry.py` 的 `requires_token` / `supports_api_url` / `supports_rpm`，由 `routes_datasource` 序列化到配置页。
+
+抓取单元形态：akshare 的 `fetch_unit="symbol"`（Sina 接口只能按标的取全历史），fetcher 经 `get_daily_window` 按标的分批取一次窗口数据再按日切分入库——请求数为「标的数」级；新接入的按标的取数源应实现同一契约（`src/yafip/data/base.py`）。
 
 日历口径：tushare `trade_cal` 返回全自然日（dense），单次最多约 6000 行 → 按 10 年分段、每段成功后立即落库；akshare 指数日K只返回开市日（sparse），相邻开市日间隔 >31 自然日视为空洞。缺窗补齐与水位密度守卫见 `INVARIANTS.md` I-22。
 

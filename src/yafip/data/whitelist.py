@@ -15,8 +15,13 @@ from typing import Any
 from yafip.config import ConfigService
 from yafip.core.audit import AuditService
 from yafip.core.db import Database, now_iso
-from yafip.data.base import DataSource
-from yafip.data.market import MARKET_CN_A, MarketError, require_market, validate_symbol
+from yafip.data.market import (
+    MARKET_CN_A,
+    MarketError,
+    normalize_symbol,
+    require_market,
+    validate_symbol,
+)
 from yafip.data.repository import Repository
 
 LATEST_METRIC = "total_mv"
@@ -55,13 +60,11 @@ class WhitelistService:
         repo: Repository,
         config: ConfigService,
         audit: AuditService,
-        source: DataSource | None = None,
     ):
         self.db = db
         self.repo = repo
         self.config = config
         self.audit = audit
-        self.source = source
 
     # -- 配置 ---------------------------------------------------------------
     def config_view(self, market: str | None = None) -> dict:
@@ -152,8 +155,15 @@ class WhitelistService:
     # -- 成员 CRUD（人工维护；删除唯一路径） --------------------------------
     @staticmethod
     def _normalize(market: str, symbol: str) -> str:
+        """入库前规范化 + 校验：与抓取主键口径一致。
+
+        先 normalize_symbol（HK 补零到 5 位——Sina 接口要求 00700，否则 4/5 位
+        混存会让该标的永远对不上 bar_daily 主键），再 validate_symbol（格式校验；
+        normalize_symbol 的 US 路径不校验格式，必须补一道）。
+        """
         try:
-            return validate_symbol(market, symbol)
+            code = normalize_symbol(market, symbol)
+            return validate_symbol(market, code)
         except MarketError as exc:
             raise WhitelistError(f"symbol 格式不合法（{market}）：{exc}") from exc
 
@@ -195,6 +205,7 @@ class WhitelistService:
             rule_key=current.get("rule_key"),
             metric_value=current.get("metric_value"),
             as_of_date=current.get("as_of_date"),
+            computed_at=current.get("computed_at"),  # 改备注不改变「入选时间」语义
             reason=new_reason or None,
             source=current.get("source") or "manual",
         )

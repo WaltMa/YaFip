@@ -171,14 +171,18 @@ class ConfigService:
     def get_int(self, key: str, default: int = 0) -> int:
         try:
             return int(float(str(self.get(key, str(default)))))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError：int(float("inf"))——绕过 API 的毒值（直改库/旧库残留）
+            # 不允许让服务启动崩溃，回退默认值
             return default
 
     def get_float(self, key: str, default: float = 0.0) -> float:
         try:
-            return float(str(self.get(key, str(default))))
-        except (TypeError, ValueError):
+            value = float(str(self.get(key, str(default))))
+        except (TypeError, ValueError, OverflowError):
             return default
+        # inf/nan 同理：读取侧兜底回默认值（I-19 写入侧已拒，此处防绕过路径）
+        return value if math.isfinite(value) else default
 
     def get_bool(self, key: str, default: bool = False) -> bool:
         value = self.get(key, None)

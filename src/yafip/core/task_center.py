@@ -19,7 +19,7 @@ import time
 import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from yafip.core.cancel_token import CancelToken, TaskCancelled
@@ -71,9 +71,6 @@ class TaskSpec:
     params: dict[str, Any]
     handler: str
     lock_key: str                       # (task_type, market) 派生
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
 
 
 @dataclass
@@ -162,10 +159,19 @@ class TaskCenter:
 
     # -- 预算分摊 -----------------------------------------------------------
     def current_budget(self) -> float:
-        """per_task_budget = min(cpu_ratio, cpu_budget_ratio / active_tasks)。"""
+        """per_task_budget = min(cpu_ratio, cpu_budget_ratio / active_tasks)。
+
+        两个比率动态读 config（内存缓存）：系统设置保存后运行中任务即时生效，
+        不必重启（max_concurrency 涉及信号量/线程池仍需重启）。
+        """
         with self._lock:
             active = max(1, self._active)
-        return min(self.cpu_ratio, self.cpu_budget_ratio / active)
+        cpu_ratio = self.cpu_ratio
+        budget_ratio = self.cpu_budget_ratio
+        if self.config is not None:
+            cpu_ratio = self.config.get_float("task.cpu_ratio", TASK_CPU_RATIO)
+            budget_ratio = self.config.get_float("task.cpu_budget_ratio", GLOBAL_CPU_BUDGET_RATIO)
+        return min(cpu_ratio, budget_ratio / active)
 
     # -- 注册 ---------------------------------------------------------------
     def register(self, name: str, handler: Callable[[TaskContext, dict], Any]) -> None:
@@ -417,7 +423,12 @@ class TaskCenter:
             sets.append("message=?")
             values.append(message)
         values.append(task_id)
-        self.db.execute(f"UPDATE task SET {', '.join(sets)} WHERE id=?", values)
+        # 终态守卫：kill/shutdown 落终态后，handler 线程迟到的进度不得把
+        # stage/message 覆盖回「执行中」（否则前端状态与进度自相矛盾）
+        self.db.execute(
+            f"UPDATE task SET {', '.join(sets)} WHERE id=? AND status IN ('PENDING','RUNNING','STOPPING')",
+            values,
+        )
         self._publish(task_id)
 
     def append_log(self, task_id: str, level: str, message: str) -> None:
@@ -649,11 +660,11 @@ class TaskCenter:
         return killed
 
     def shutdown(self, wait_timeout: float = 0.0) -> None:
-        """关闭线程池；把残留 PENDING/RUNNING 统一落终态（FAILED）。
+        """关闭线程池；把残留 PENDING/RUNNING/STOPPING 统一落终态（FAILED）。
 
         - 先取消未启动的 future；wait_timeout>0 时等运行中任务结束（有界）；
-        - 超时/直接调用时把残留 PENDING/RUNNING 标记 FAILED，避免 Ctrl+C 后
-          排队任务永远 PENDING 占着 lock_key。
+        - 超时/直接调用时把残留活跃任务标记 FAILED（含 STOPPING：kill 后 handler
+          仍卡在 IO 的任务），避免 Ctrl+C 后任务永远占着 lock_key。
         """
         self._executor.shutdown(wait=False, cancel_futures=True)
         if wait_timeout and wait_timeout > 0:
@@ -665,7 +676,7 @@ class TaskCenter:
         self.db.execute(
             """
             UPDATE task SET status='FAILED', error=?, finished_at=?, stage='中断'
-            WHERE status IN ('PENDING','RUNNING')
+            WHERE status IN ('PENDING','RUNNING','STOPPING')
             """,
             ("服务关闭导致中断，可重跑（断点会自动续传）", now_iso()),
         )

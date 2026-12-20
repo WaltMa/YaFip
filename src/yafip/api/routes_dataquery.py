@@ -57,7 +57,20 @@ def daily(
     if price_type not in {"raw", "qfq", "hfq"}:
         price_type = "raw"
     items = ctx.repo.daily_query(market, symbol, start, end, price_type=price_type, limit=limit)
-    return ok({"market": market, "symbol": symbol, "price_type": price_type, "start": start, "end": end, "items": items})
+    # 长区间静默截断会让「近年数据消失」且无提示：附带 total / has_more
+    total = ctx.repo.daily_count(market, symbol, start, end)
+    return ok(
+        {
+            "market": market,
+            "symbol": symbol,
+            "price_type": price_type,
+            "start": start,
+            "end": end,
+            "total": total,
+            "has_more": total > len(items),
+            "items": items,
+        }
+    )
 
 
 @router.get("/coverage")
@@ -107,7 +120,6 @@ def progress(request: Request, market: str = MARKET_CN_A):
     latest = ctx.repo.latest_bar_date(market)
     next_open = None
     if watermark:
-        tomorrow = (date.fromisoformat(watermark) + timedelta(days=1)).isoformat()
         next_open = ctx.repo.latest_open_date(market, date.today().isoformat())
         if next_open and next_open <= watermark:
             next_open = None
