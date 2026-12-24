@@ -165,6 +165,7 @@ def test_replace_writes_rows_and_state(tmp_path):
         assert totals["D"] == {
             "symbols": 1, "rows": 3, "last_built_at": "2024-03-01T10:00:00",
             "first_built_at": "2024-03-01T10:00:00", "built_through": DATES[-1], "data_version": row["data_version"],
+            "config_stale": 0,
         }
     finally:
         db.close_all()

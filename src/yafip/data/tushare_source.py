@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import time
@@ -50,6 +51,21 @@ META_INTERFACES = {"trade_cal", "stock_basic"}
 RATE_LIMIT_WAIT_MAX = 180.0
 # tushare 库默认地址是明文 http（token 随请求体发送）；必须无条件显式覆盖为 https
 DEFAULT_API_URL = "https://api.tushare.pro/dataapi"
+# 单接口单次返回行数上限（tushare 服务端截断不报错）：达到即判失败，防静默缺数据。
+# trade_cal 已按 10 年分段（约 3652 行）不会触达，不检查。
+TUSHARE_ROW_LIMIT = 6000
+
+logger = logging.getLogger("yafip")
+
+
+def _reject_truncation(df: pd.DataFrame | None, interface: str) -> None:
+    """返回行数达到单次上限即抛错：tushare 截断不报错，静默缺数据比失败更危险。"""
+    if df is not None and len(df) >= TUSHARE_ROW_LIMIT:
+        raise DataSourceError(
+            f"tushare 接口 {interface} 返回 {len(df)} 行，达到单次 {TUSHARE_ROW_LIMIT} 行上限，"
+            "疑似被截断——任务失败以防静默缺数据（I-25）；"
+            "若 A 股上市数确已达到 6000，需改造为按代码段分批抓取后再放开"
+        )
 
 
 class TushareSource(DataSource):
@@ -178,6 +194,16 @@ class TushareSource(DataSource):
                 result = func(**kwargs)
                 if result is None:
                     raise DataSourceError("数据源返回空结果（非数据集为空）")
+                if isinstance(result, pd.DataFrame) and result.empty and attempt < retry_max:
+                    # tushare 客户端对 HTTP ≥ 400 静默返回空表（不抛异常，重试/限频协商都看不到）：
+                    # 空结果按可重试处理（瞬时 5xx / 网关抖动），预算耗尽后原样返回空表，
+                    # 语义由调用方判定（fetcher 按当日失败 / I-25 市值失败 / 日历 soft-tail 告警）
+                    attempt += 1
+                    logger.warning(
+                        "tushare 接口 %s 返回空结果，第 %s/%s 次重试", interface, attempt, retry_max,
+                    )
+                    time.sleep(min(2 ** (attempt - 1), 10))
+                    continue
                 return result
             except FatalDataSourceError:
                 raise
@@ -226,6 +252,7 @@ class TushareSource(DataSource):
             list_status="L",
             fields="ts_code,symbol,name,area,industry,market,list_date,delist_date",
         )
+        _reject_truncation(df, "stock_basic")
         if df is None or df.empty:
             return pd.DataFrame(columns=BASIC_COLUMNS)
         result = df.copy()
@@ -275,6 +302,7 @@ class TushareSource(DataSource):
         self._require_cn_a(market)
         pro = self._pro()
         df = self._call(pro.daily, "daily", trade_date=to_tushare_date(trade_date))
+        _reject_truncation(df, "daily")
         if df is None or df.empty:
             return pd.DataFrame(columns=DAILY_COLUMNS)
         df = df.copy()
@@ -285,6 +313,7 @@ class TushareSource(DataSource):
         self._require_cn_a(market)
         pro = self._pro()
         df = self._call(pro.adj_factor, "adj_factor", trade_date=to_tushare_date(trade_date))
+        _reject_truncation(df, "adj_factor")
         if df is None or df.empty:
             return pd.DataFrame(columns=ADJ_COLUMNS)
         df = df.copy()
@@ -300,6 +329,7 @@ class TushareSource(DataSource):
             trade_date=to_tushare_date(trade_date),
             fields="ts_code,trade_date,total_mv",
         )
+        _reject_truncation(df, "daily_basic")
         if df is None or df.empty:
             return pd.DataFrame(columns=MV_COLUMNS)
         df = df.copy()

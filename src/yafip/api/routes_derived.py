@@ -124,9 +124,14 @@ def _sample_frame(size: int = 120) -> pd.DataFrame:
 
 
 @router.get("/indicators")
-def list_indicators(request: Request):
+def list_indicators(request: Request, include_disabled: int = 0):
     ctx = get_ctx(request)
-    return ok({"items": ind.builtin_definitions() + ctx.derived.definitions.list_indicators()})
+    return ok(
+        {
+            "items": ind.builtin_definitions()
+            + ctx.derived.definitions.list_indicators(include_disabled=bool(include_disabled))
+        }
+    )
 
 
 @router.post("/indicators")

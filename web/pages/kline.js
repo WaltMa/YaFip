@@ -88,7 +88,12 @@
     const params = subParams || {};
     if (volMaVisible !== false) list.push({ id: "vol_ma", kind: "VOL_MA", params: params.VOL_MA || { N: 5 } });
     if (subKind && subKind !== "VOL") {
-      list.push({ id: "sub", kind: subKind, params: params[subKind] || undefined });
+      // 自定义指标的定义 id 以 ind_ 开头（后端 DefinitionStore 生成）：副图按 CUSTOM + def_id 请求
+      if (String(subKind).indexOf("ind_") === 0) {
+        list.push({ id: "sub", kind: "CUSTOM", def_id: subKind });
+      } else {
+        list.push({ id: "sub", kind: subKind, params: params[subKind] || undefined });
+      }
     }
     return list;
   }
@@ -107,9 +112,66 @@
   }
 
   // ---------------------------------------------------------------------
+  // tooltip 数值格式化（纯函数，冒烟测试断言）
+  // ---------------------------------------------------------------------
+  function trimZeros(text) {
+    return text.indexOf(".") >= 0 ? text.replace(/0+$/, "").replace(/\.$/, "") : text;
+  }
+
+  function formatNum(value, digits) {
+    const num = Number(value);
+    if (value === null || value === undefined || isNaN(num)) return "-";
+    return digits > 2 ? trimZeros(num.toFixed(digits)) : num.toFixed(digits);
+  }
+
+  function formatVol(value) {
+    const num = Number(value);
+    if (value === null || value === undefined || isNaN(num)) return "-";
+    const abs = Math.abs(num);
+    if (abs >= 1e8) return trimZeros((num / 1e8).toFixed(2)) + "亿";
+    if (abs >= 1e4) return trimZeros((num / 1e4).toFixed(2)) + "万";
+    return trimZeros(num.toFixed(2));
+  }
+
+  function formatPct(value) {
+    const num = Number(value);
+    if (value === null || value === undefined || isNaN(num)) return "-";
+    return (num > 0 ? "+" : "") + num.toFixed(2) + "%";
+  }
+
+  function formatChange(value) {
+    const num = Number(value);
+    if (value === null || value === undefined || isNaN(num)) return "-";
+    return (num > 0 ? "+" : "") + num.toFixed(2);
+  }
+
+  // axis 触发的 tooltip：日期 + 开高低收/涨跌/量额 + 各指标线（按系列颜色）
+  function tooltipHTML(params, items) {
+    if (!Array.isArray(params) || !params.length) return "";
+    const item = (items || [])[params[0].dataIndex] || {};
+    const parts = ['<div style="font-weight:600">' + (item.bar_date || params[0].axisValue || "") + "</div>"];
+    parts.push(
+      '<div style="margin-top:4px">开：' + formatNum(item.open, 2) + "　高：" + formatNum(item.high, 2) +
+        "　低：" + formatNum(item.low, 2) + "　收：" + formatNum(item.close, 2) + "</div>"
+    );
+    parts.push("<div>涨跌：" + formatChange(item.change) + "（" + formatPct(item.pct_chg) + "）</div>");
+    parts.push("<div>成交量：" + formatVol(item.vol) + "　成交额：" + formatVol(item.amount) + "</div>");
+    params.forEach(function (param) {
+      if (param.seriesType === "candlestick" || param.seriesName === "成交量") return;
+      const value = param.value && typeof param.value === "object" ? param.value.value : param.value;
+      const isVolume = param.seriesName === "VOL MA";
+      parts.push(
+        '<div style="margin-top:2px">' + param.marker + " " + param.seriesName + "：" +
+          (isVolume ? formatVol(value) : formatNum(value, 4)) + "</div>"
+      );
+    });
+    return parts.join("");
+  }
+
+  // ---------------------------------------------------------------------
   // 图表配置：主图（K 线 + 均线/布林带）+ 成交量 + 可切换的副图指标
   // ---------------------------------------------------------------------
-  function buildOption(items, series, main, subKind, subColors, volMaColor) {
+  function buildOption(items, series, main, subKind, subColors, volMaColor, subLabel) {
     const rows = items || [];
     const data = series || {};
     const palette = subColors && subColors.length ? subColors : SUB_COLORS;
@@ -187,13 +249,20 @@
         [["RSI1", "rsi1"], ["RSI2", "rsi2"], ["RSI3", "rsi3"]].forEach(function (pair, index) {
           output.push(line(pair[0], values[pair[1]], palette[index], 2));
         });
+      } else {
+        // 自定义副图指标：单输出 DSL 序列画单线（线名取定义名）
+        output.push(line(subLabel || "自定义指标", Array.isArray(values) ? values : [], palette[0], 2));
       }
     }
     const xAxisIndex = xAxes.map(function (_item, index) { return index; });
     return {
       animation: false,
       legend: { top: 0 },
-      tooltip: { trigger: "axis", axisPointer: { type: "cross" } },
+      tooltip: {
+        trigger: "axis",
+        axisPointer: { type: "cross" },
+        formatter: function (params) { return tooltipHTML(params, rows); },
+      },
       axisPointer: { link: [{ xAxisIndex: "all" }] },
       grid: grids,
       xAxis: xAxes,
@@ -218,6 +287,11 @@
     defaultSubParams: defaultSubParams,
     indicatorRequest: indicatorRequest,
     buildOption: buildOption,
+    formatNum: formatNum,
+    formatVol: formatVol,
+    formatPct: formatPct,
+    formatChange: formatChange,
+    tooltipHTML: tooltipHTML,
   };
 
   function Kline() {
@@ -247,10 +321,20 @@
     const [dryRun, setDryRun] = React.useState(null);
     const chartRef = React.useRef(null);
     const instanceRef = React.useRef(null);
+    const appliedProfilesRef = React.useRef({});
     const seq = React.useRef(0);
     const canAdj = market === "CN_A";
     // 副图停用等价于「只看成交量」：请求与图表都不带指标实例
     const effectiveSub = subVisible ? subKind : "VOL";
+    // 副图自定义指标：subKind 为定义 id（ind_ 前缀）时按 CUSTOM 处理；
+    // 供请求、图表配置与抽屉显示使用，必须先于各 useEffect 声明
+    const subKindIsCustom = !!subKind && String(subKind).indexOf("ind_") === 0;
+    const subLabel = subKindIsCustom
+      ? ((definitions.find(function (item) { return item.id === subKind; }) || {}).name || "自定义指标")
+      : null;
+    const customSubOptions = definitions
+      .filter(function (item) { return !item.builtin && item.panel === "sub" && item.enabled !== 0; })
+      .map(function (item) { return { value: item.id, label: item.name }; });
     const status = Y.useApi("/derived/state" + Y.qs({ market: market }), [market]);
     const notBuilt = !!error && error.indexOf("尚未构建") >= 0;
 
@@ -264,7 +348,8 @@
 
     React.useEffect(
       function () {
-        Y.api("/derived/indicators")
+        // 带 include_disabled：抽屉的管理列表需要看到已停用项（可选下拉自行按 enabled 过滤）
+        Y.api("/derived/indicators" + Y.qs({ include_disabled: 1 }))
           .then(function (data) { setDefinitions((data && data.items) || []); })
           .catch(function () {});
         Y.api("/derived/profiles" + Y.qs({ market: market }))
@@ -272,6 +357,22 @@
           .catch(function () {});
       },
       [market]
+    );
+
+    // 默认模板：同一会话内每个「市场+周期」组合首次进入时自动套用；
+    // 之后手动调整不被覆盖，返回该组合也不重复套用
+    React.useEffect(
+      function () {
+        const key = market + "|" + period;
+        if (appliedProfilesRef.current[key]) return;
+        const profile = (profiles || []).find(function (item) {
+          return item.is_default && item.period === period && (!item.market || item.market === market);
+        });
+        if (!profile) return;
+        appliedProfilesRef.current[key] = true;
+        applyProfile(profile.id);
+      },
+      [market, period, profiles]
     );
 
     // 重建任务结束后刷新派生层状态
@@ -335,10 +436,17 @@
         const node = chartRef.current;
         if (!echarts || !node) return undefined;
         if (!instanceRef.current) instanceRef.current = echarts.init(node);
-        const resize = function () { instanceRef.current.resize(); };
+        const resize = function () { if (instanceRef.current) instanceRef.current.resize(); };
         window.addEventListener("resize", resize);
+        // 容器自身尺寸变化（如侧栏折叠）也要重排；无 ResizeObserver 的环境退化为仅 window.resize
+        let observer = null;
+        if (typeof window.ResizeObserver === "function") {
+          observer = new ResizeObserver(resize);
+          observer.observe(node);
+        }
         return function () {
           window.removeEventListener("resize", resize);
+          if (observer) observer.disconnect();
           if (instanceRef.current) {
             instanceRef.current.dispose();
             instanceRef.current = null;
@@ -354,13 +462,13 @@
           instanceRef.current.setOption(
             buildOption(
               kline.items || [], kline.indicator_series || {}, main, effectiveSub,
-              [subColor].concat(SUB_COLORS.slice(1)), volMaColor
+              [subColor].concat(SUB_COLORS.slice(1)), volMaColor, subLabel
             ),
             true
           );
         }
       },
-      [kline, main, effectiveSub, subColor, volMaColor]
+      [kline, main, effectiveSub, subColor, volMaColor, subLabel]
     );
 
     async function search(keyword) {
@@ -476,12 +584,14 @@
       // 模板里的副图实例携带参数、可见性与颜色；兼容只有 kind 的旧模板
       const subInstances = Array.isArray(profile.sub_json) ? profile.sub_json : [];
       const subItem = subInstances.find(function (item) {
-        return item && SUB_OPTIONS.some(function (option) { return option.value === item.kind; });
+        if (!item) return false;
+        if (item.kind === "CUSTOM" && item.def_id) return true;
+        return SUB_OPTIONS.some(function (option) { return option.value === item.kind; });
       });
       const volItem = subInstances.find(function (item) { return item && item.kind === "VOL_MA"; });
       if (subItem) {
-        setSubKind(subItem.kind);
-        if (subItem.kind !== "VOL" && subItem.params) {
+        setSubKind(subItem.kind === "CUSTOM" ? subItem.def_id : subItem.kind);
+        if (subItem.kind !== "VOL" && subItem.kind !== "CUSTOM" && subItem.params) {
           setSubParams(function (previous) {
             return Object.assign({}, previous, { [subItem.kind]: subItem.params });
           });
@@ -513,7 +623,9 @@
             adj_mode: adjMode,
             main_json: main,
             sub_json: [
-              { id: "sub", kind: subKind, params: subParams[subKind] || {}, visible: subVisible, color: subColor },
+              subKindIsCustom
+                ? { id: "sub", kind: "CUSTOM", def_id: subKind, visible: subVisible, color: subColor }
+                : { id: "sub", kind: subKind, params: subParams[subKind] || {}, visible: subVisible, color: subColor },
               { id: "vol_ma", kind: "VOL_MA", params: subParams.VOL_MA, color: volMaColor, visible: volMaVisible },
             ],
             is_default: true,
@@ -557,6 +669,36 @@
       }
     }
 
+    async function toggleCustom(id, value) {
+      try {
+        const data = await Y.api("/derived/indicators/" + id, { method: "PUT", body: { enabled: value } });
+        setDefinitions(definitions.map(function (item) { return item.id === id ? data : item; }));
+        antd.message.success(value ? "指标已启用" : "指标已停用");
+      } catch (err) {
+        Y.notifyError(err);
+      }
+    }
+
+    function removeCustom(id) {
+      antd.Modal.confirm({
+        title: "删除自定义指标",
+        content: "删除为软删除（停用），指标不再出现在可选列表；已保存模板中的引用会显示为不可用。",
+        okText: "删除",
+        cancelText: "取消",
+        onOk: async function () {
+          try {
+            await Y.api("/derived/indicators/" + id, { method: "DELETE" });
+            setDefinitions(definitions.map(function (item) { return item.id === id ? Object.assign({}, item, { enabled: 0 }) : item; }));
+            setMain(main.filter(function (item) { return item.def_id !== id; }));
+            if (subKind === id) setSubKind("VOL");
+            antd.message.success("指标已删除");
+          } catch (err) {
+            Y.notifyError(err);
+          }
+        },
+      });
+    }
+
     const statusData = status.data;
     const periodProfiles = profiles.filter(function (item) {
       return item.period === period && (!item.market || item.market === market);
@@ -564,6 +706,7 @@
     const customOptions = definitions
       .filter(function (item) { return !item.builtin && item.panel === "main" && item.enabled !== 0; })
       .map(function (item) { return { value: item.id, label: item.name }; });
+    const customDefs = definitions.filter(function (item) { return !item.builtin; });
     const items = (kline && kline.items) || [];
     const lastPartial = items.length ? items[items.length - 1].is_partial === 1 : false;
 
@@ -593,9 +736,9 @@
               style=${{ marginBottom: 12 }}
               type="warning"
               showIcon
-              message="原始行情已更新，派生数据已过期"
+              message="派生数据已过期"
               description=${"有 " + (statusData.periods && statusData.periods.D ? statusData.periods.D.stale : 0) +
-                " 只标的的原始行情在上次重建后有变化，请重新执行「重建派生数据」。"}
+                " 只标的的原始行情或构建口径（指标/指纹算法升级）在上次重建后有变化，请重新执行「重建派生数据」。"}
             />`
           : statusData
           ? html`<${antd.Tag} color="green">派生数据正常（构建于 ${Y.fmt.time(statusData.periods && statusData.periods.D ? statusData.periods.D.last_built_at : "")}）<//>`
@@ -621,6 +764,15 @@
           : null}
         ${kline && kline.stale
           ? html`<${antd.Alert} style=${{ marginBottom: 12 }} type="warning" showIcon message="原始行情已更新，图中的派生数据可能不是最新，请重建后再看。" />`
+          : null}
+        ${kline && kline.indicator_errors && kline.indicator_errors.length
+          ? html`<${antd.Alert}
+              style=${{ marginBottom: 12 }}
+              type="warning"
+              showIcon
+              message="部分指标未显示"
+              description=${kline.indicator_errors.map(function (item) { return item.message; }).join("；")}
+            />`
           : null}
 
         <${antd.Card} style=${{ marginBottom: 12 }}>
@@ -654,6 +806,15 @@
             />
             <${antd.DatePicker.RangePicker} value=${range} onChange=${setRange} />
             <${antd.Segmented} value=${subKind} onChange=${setSubKind} options=${SUB_OPTIONS} />
+            <${antd.Select}
+              style=${{ width: 160 }}
+              placeholder="自定义副图"
+              value=${subKindIsCustom ? subKind : null}
+              onChange=${function (value) { setSubKind(value || "VOL"); }}
+              allowClear
+              options=${customSubOptions}
+              notFoundContent="暂无副图自定义指标"
+            />
             <${antd.Button} icon=${React.createElement(icons.SlidersOutlined)} onClick=${function () { setDrawerOpen(true); }}>
               指标设置
             <//>
@@ -788,7 +949,7 @@
             ? html`
                 <div style=${{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 16 }}>
                   <${antd.Switch} size="small" checked=${subVisible} onChange=${setSubVisible} />
-                  <span style=${{ width: 96 }}>${subKind}</span>
+                  <span style=${{ width: 96 }}>${subKindIsCustom ? subLabel : subKind}</span>
                   ${Object.keys(SUB_PARAM_SCHEMA[subKind] || {}).map(function (name) {
                     const meta = SUB_PARAM_SCHEMA[subKind][name];
                     return html`
@@ -806,6 +967,9 @@
                       </span>
                     `;
                   })}
+                  ${subKind === "MACD" && (subParams.MACD.fast || 0) >= (subParams.MACD.slow || 0)
+                    ? html`<span style=${{ fontSize: 12, color: "#f5222d" }}>快线周期应小于慢线周期</span>`
+                    : null}
                   <input
                     type="color"
                     value=${subColor}
@@ -843,6 +1007,24 @@
               ? html`<${antd.Alert} type=${dryRun.ok ? "success" : "error"} showIcon message=${dryRun.text} />`
               : null}
           <//>
+          <${antd.Typography.Title} level=${5}>自定义指标管理<//>
+          ${customDefs.length === 0
+            ? html`<${antd.Typography.Paragraph} type="secondary">暂无自定义指标<//>`
+            : customDefs.map(function (item) {
+                return html`
+                  <div key=${item.id} style=${{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+                    <${antd.Switch}
+                      size="small"
+                      checked=${item.enabled !== 0}
+                      onChange=${function (value) { toggleCustom(item.id, value); }}
+                    />
+                    <span style=${{ width: 96, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>${item.name}</span>
+                    <${antd.Tag} style=${{ margin: 0 }}>${item.panel === "main" ? "主图" : "副图"}<//>
+                    <span style=${{ flex: 1, fontSize: 12, color: "#6b7280", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>${item.expr}</span>
+                    <${antd.Button} size="small" type="link" danger onClick=${function () { removeCustom(item.id); }}>删除<//>
+                  </div>
+                `;
+              })}
           <${antd.Typography.Paragraph} type="secondary">
             支持函数：REF / MA / EMA / SMA / STD / HHV / LLV / CROSS / ABS / MAX / MIN，字段：CLOSE / OPEN / HIGH / LOW / VOL / AMOUNT / DI。
           <//>

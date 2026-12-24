@@ -45,8 +45,8 @@
 | `instrument.market`, `symbol` | 复合主键；`symbol` 为内部规范化符号 |
 | `instrument.name` | 名称（源提供则填） |
 | `instrument.asset_type` | `STOCK` / `ETF` / `INDEX`（`VIX` 预留）；仅源/代码段推断，非门禁依据 |
-| `instrument.exchange` | 交易所（如 `SSE` / `SZSE` / `HKEX`） |
-| `instrument.currency` | 币种，与行情表 `market_units` 一致 |
+| `instrument.exchange` | 交易所（`SSE` / `SZSE` / `BSE` / `SEHK`）；源未提供时按代码后缀推断（`src/yafip/data/market.py` 的 `infer_exchange`，tushare `stock_basic` 不带该列）；US 多交易所无法由代码判定，为空 |
+| `instrument.currency` | 币种，与行情表 `market_units` 同源（源未提供时取 `market_units(market)`，I-25） |
 | `instrument.list_date` / `delist_date` | 上市/退市日；退市日期多数为空 |
 | `instrument.status` | `L` 上市 / `D` 退市 / `P` 暂停；**A 股当前只同步 `L`**（`stock_basic list_status='L'`），库中全为 `L` |
 | `instrument.ext_json` | 市场/类型特有字段的 JSON，不打平（异构扩展位） |
@@ -55,7 +55,7 @@
 | `instrument_metric.market`, `symbol`, `metric_key` | 复合主键；同一 `(market,symbol,key)` 覆盖更新 |
 | `instrument_metric.metric_value` | 指标值（REAL） |
 | `instrument_metric.unit` | 单位；当前 `total_mv` 为 `万元`（tushare `daily_basic` 原单位） |
-| `instrument_metric.as_of_date` | 指标快照日期。**不是历史版本**：同 key 覆盖写，无法回溯旧值（README「后续方向」已说明） |
+| `instrument_metric.as_of_date` | 指标快照日期 = 市场本地最近**已收盘**交易日（未收盘取昨日，与增量窗口同口径，I-25）。**不是历史版本**：同 key 覆盖写，无法回溯旧值（README「后续方向」已说明） |
 | `instrument_metric.source` | 数据源名 |
 | `instrument_metric.updated_at` | 最近更新时间 |
 
@@ -85,7 +85,7 @@
 | `is_open` | 1 开市 / 0 休市；tushare `trade_cal` 返回**全自然日（dense）**，akshare 指数日K只返回开市日（sparse） |
 | `pretrade_date` | 上一开市日；源提供则填，可能为空 |
 
-日历只按**缺失窗口**补拉；水位推进前有密度守卫。判定与分段规则以 `docs/INVARIANTS.md` I-22 为唯一规范源。
+日历只按**缺失窗口**补拉；水位推进前有密度守卫。判定与分段规则以 `docs/INVARIANTS.md` I-22 为唯一规范源；dense 源抓取后仍留洞即任务失败（I-25），实现于 `src/yafip/data/calendar.py`。
 
 ### `whitelist_member` — 白名单
 
@@ -187,14 +187,14 @@ CN_A 手工新增门禁见 `docs/INVARIANTS.md` I-23。
 | `market`, `symbol`, `period` | 复合主键（WITHOUT ROWID） |
 | `built_through` | 一期等于 `last_date`；预留给未来增量模式 |
 | `raw_fingerprint` | 原始层指纹；完整组成与整数化规则见下文 |
-| `anchor_factor` / `config_version` / `data_version` | 锚点、内置公式版本、`hash(raw_fingerprint + anchor_factor + config_version)` |
+| `anchor_factor` / `config_version` / `data_version` | 锚点、内置公式版本（当前 `futu-2`）、`hash(raw_fingerprint + anchor_factor + config_version)`。**指纹组成或指标公式变更必须递增 `CONFIG_VERSION`**：新旧指纹/口径不可比，靠版本号暴露过期 |
 | `row_count` / `status` / `last_built_at` / `error` | 行数、状态（一期成功写 `success`）、构建时间、错误；`building`/`failed` 为增量模式预留 |
 
 **指纹组成**：`bars 行数 : 最大 bar 日期 : 七列行情整数化求和 : 单位列去重值 : 有效因子行数 : 最大有效因子日期 : 因子整数化求和`。七列行情为 `open/high/low/close/pre_close/vol/amount`；`pre_close` 参与派生 `pre_close/change/pct_chg` 计算，单位列会被复制进派生行，因此一并纳入。单位列取 `currency/vol_unit/amount_unit` 每列去重后的非空值，不做数值缩放；只有 `adj_factor > 0` 的有效因子参与因子行数、日期和求和。
 
 **整数化规则**：每个数值列分别计算 `Σ int(value × scale)`，NULL/NaN 跳过，`int()` 向零截断，再用 Python 大整数求和。价格五列（`open/high/low/close/pre_close`）的 `scale=100`，`vol/amount` 的 `scale=1`，`adj_factor` 的 `scale=1000000`；重建与过期检测复用同一函数。
 
-**过期（stale）**：当前原始层指纹 ≠ `derived_state.raw_fingerprint` 即派生数据落后于原始层；`/api/derived/state` 与 `/api/derived/kline` 返回该标记，一期不自动重建。
+**过期（stale）**：当前原始层指纹 ≠ `derived_state.raw_fingerprint`，或 `derived_state.config_version` ≠ 代码当前 `CONFIG_VERSION`（口径升级），即派生数据过期；`/api/derived/state` 与 `/api/derived/kline` 返回该标记，一期不自动重建。`state_summary` 的全市场指纹扫描按签名（行数/最大日期/最近成功日 K 任务/版本）缓存。
 
 ### `indicator_def` / `chart_profile` — 指标定义与看盘模板
 

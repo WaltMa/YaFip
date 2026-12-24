@@ -242,9 +242,17 @@ def test_success_hook_exception_does_not_fail_task(tmp_path):
     center.register("ok", lambda ctx, params: {})
     task_id = center.submit(spec("ok"))
     wait_for(center, task_id, {"SUCCESS"})
-    warns = [r for r in db.query(
-        "SELECT message FROM task_log WHERE task_id=? AND level='WARN'", (task_id,)
-    )]
+    # 成功回调在状态落 SUCCESS 之后才执行：状态已翻转不代表回调已跑完（机器负载高时
+    # 立即查日志会读到空），对 WARN 日志做有界等待
+    deadline = time.time() + 5.0
+    warns = []
+    while time.time() < deadline:
+        warns = [r for r in db.query(
+            "SELECT message FROM task_log WHERE task_id=? AND level='WARN'", (task_id,)
+        )]
+        if any("cleanup broken" in r["message"] for r in warns):
+            break
+        time.sleep(0.02)
     assert any("cleanup broken" in r["message"] for r in warns)
 
 

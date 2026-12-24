@@ -115,14 +115,44 @@ def test_kline_validates_parameters(stack):
         {"market": "CN_A", "symbol": "600519.SH", "start": "2025-01-01", "end": "2024-01-01"},
         {"market": "CN_A", "symbol": "600519.SH", "indicators": "[not json"},
         {"market": "CN_A", "symbol": "600519.SH", "indicators": "{\"kind\":\"MA\"}"},
+        {"market": "CN_A", "symbol": "600519.SH", "indicators": "[\"MA\"]"},
         {"market": "HK", "symbol": "00700.HK", "adj_mode": "qfq"},
-        {"market": "CN_A", "symbol": "600519.SH", "indicators": json.dumps([{"kind": "CCI"}])},
-        {"market": "CN_A", "symbol": "600519.SH", "indicators": json.dumps([{"kind": "MA", "params": {"N": 4}}])},
     ]
     for params in bad:
         response = stack.client.get("/api/derived/kline", params=params)
         assert response.status_code == 400, params
         assert response.json()["code"] == 4001, params
+
+
+def test_kline_bad_indicator_instance_does_not_break_chart(stack):
+    """单个指标实例错误只影响该实例：行情照常返回，errors 给中文原因。"""
+    seed_series(stack.db, "600519.SH", [10.0 + index for index in range(30)])
+    stack.rebuild({})
+    params = {
+        "market": "CN_A",
+        "symbol": "600519.SH",
+        "start": "2024-01-01",
+        "end": "2024-12-31",
+        "indicators": json.dumps(
+            [
+                {"id": "ma5", "kind": "MA", "params": {"N": 5}},
+                {"id": "bad1", "kind": "CCI"},
+                {"id": "bad2", "kind": "MA", "params": {"N": 4}},
+                {"id": "macd", "kind": "MACD", "params": {"fast": 30, "slow": 26, "signal": 9}},
+            ]
+        ),
+    }
+    response = stack.client.get("/api/derived/kline", params=params)
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert len(data["items"]) == 30
+    assert data["indicator_series"]["ma5"][-1] is not None
+    assert "macd" not in data["indicator_series"]
+    errors = {item["id"]: item for item in data["indicator_errors"]}
+    assert set(errors) == {"bad1", "bad2", "macd"}
+    assert "未知指标" in errors["bad1"]["message"]
+    assert "取值应在" in errors["bad2"]["message"]
+    assert "快线" in errors["macd"]["message"]
 
 
 def test_kline_before_rebuild_returns_4002(stack):
@@ -271,8 +301,9 @@ def test_kline_with_custom_indicator(stack):
     series = stack.client.get("/api/derived/kline", params=params).json()["data"]["indicator_series"]
     assert series["c"][4] == pytest.approx(12.0 / 14.0)
     missing = json.dumps([{"id": "c", "kind": "CUSTOM", "def_id": "ind_missing"}])
-    response = stack.client.get("/api/derived/kline", params={**params, "indicators": missing})
-    assert response.status_code == 400 and "def_id" in response.json()["message"]
+    data = stack.client.get("/api/derived/kline", params={**params, "indicators": missing}).json()["data"]
+    assert data["items"] and "c" not in data["indicator_series"]
+    assert "def_id" in data["indicator_errors"][0]["message"]
 
 
 # ---------------------------------------------------------------------------
@@ -284,6 +315,19 @@ def test_builtin_indicators_are_listed_and_read_only(stack):
     assert all(item["id"].startswith("builtin.") for item in items)
     assert stack.client.put("/api/derived/indicators/builtin.MA", json={"name": "x"}).status_code == 400
     assert stack.client.delete("/api/derived/indicators/builtin.MA").status_code == 400
+
+
+def test_indicators_list_include_disabled(stack):
+    """管理列表：include_disabled=1 返回停用项；默认列表只含启用项。"""
+    created = stack.client.post(
+        "/api/derived/indicators", json={"name": "甲", "expr": "MA(CLOSE,5)", "panel": "sub"}
+    ).json()["data"]
+    stack.client.delete(f"/api/derived/indicators/{created['id']}")
+    default = stack.client.get("/api/derived/indicators").json()["data"]["items"]
+    assert created["id"] not in {item["id"] for item in default if not item["builtin"]}
+    listed = stack.client.get("/api/derived/indicators", params={"include_disabled": 1}).json()["data"]["items"]
+    target = next(item for item in listed if item["id"] == created["id"])
+    assert target["enabled"] == 0 and target["name"] == "甲"
 
 
 def test_custom_indicator_crud_with_audit(stack):
@@ -417,6 +461,66 @@ def test_state_reports_stale_and_unbuilt(stack):
     payload = stack.client.get("/api/derived/state", params={"market": "CN_A"}).json()["data"]
     assert payload["unbuilt"] == 1
     assert stack.client.get("/api/derived/state", params={"market": "XX"}).status_code == 400
+
+
+def test_state_summary_reports_config_stale_without_full_scan(stack, monkeypatch):
+    """构建口径（config_version）过期时直接判定过期，不做全市场指纹扫描。"""
+    seed_series(stack.db, "600519.SH", [10.0 + index for index in range(30)])
+    stack.rebuild({})
+    stack.db.execute("UPDATE derived_state SET config_version='futu-0'")
+    calls: list[str] = []
+    original = DerivedRepository.current_fingerprint
+
+    def counting(self, market, symbol):
+        calls.append(symbol)
+        return original(self, market, symbol)
+
+    monkeypatch.setattr(DerivedRepository, "current_fingerprint", counting)
+    payload = stack.client.get("/api/derived/state", params={"market": "CN_A"}).json()["data"]
+    assert payload["stale"] is True
+    assert payload["periods"]["D"]["stale"] == 1 and payload["periods"]["W"]["stale"] == 1
+    assert calls == [], "口径过期应直接判定，不触发全市场指纹扫描"
+    # 单标的过期判定同样包含口径比对：kline 与逐标的明细都报过期
+    kline = stack.client.get("/api/derived/kline", params={"market": "CN_A", "symbol": "600519.SH"}).json()["data"]
+    assert kline["stale"] is True
+    detail = stack.client.get(
+        "/api/derived/state", params={"market": "CN_A", "detail": 1, "period": "D"}
+    ).json()["data"]
+    assert detail["items"][0]["stale"] is True
+
+
+def test_state_summary_fingerprint_scan_uses_cache(stack, monkeypatch):
+    """离开快速路径后逐标的指纹扫描按签名缓存：原始层未再变化时不重复扫描。"""
+    seed_series(stack.db, "600519.SH", [10.0 + index for index in range(30)])
+    stack.rebuild({})
+    # 等行数原地修正 + 伪造成功日 K 任务 → 绕过快速路径
+    stack.db.execute("UPDATE bar_daily SET close=88 WHERE trade_date='2024-01-03'")
+    stack.db.execute(
+        "INSERT INTO task(id, task_type, executor, market, source, lock_key, params, handler, status, progress, created_at, finished_at)"
+        " VALUES('t1', 'bars.range', 'tushare.bars.range', 'CN_A', 'manual', 'x', '{}', 'tasks.bars_range', 'SUCCESS', 100, '2024-01-01T00:00:00', '2999-01-01T00:00:00')"
+    )
+    calls: list[str] = []
+    original = DerivedRepository.current_fingerprint
+
+    def counting(self, market, symbol):
+        calls.append(symbol)
+        return original(self, market, symbol)
+
+    monkeypatch.setattr(DerivedRepository, "current_fingerprint", counting)
+    first = stack.client.get("/api/derived/state", params={"market": "CN_A"}).json()["data"]
+    assert first["stale"] is True and first["periods"]["D"]["stale"] == 1
+    assert len(calls) == 1
+    second = stack.client.get("/api/derived/state", params={"market": "CN_A"}).json()["data"]
+    assert second["stale"] is True and second["periods"]["D"]["stale"] == 1
+    assert len(calls) == 1, "签名未变时应命中缓存，不重复扫描"
+    # 最近成功日 K 任务变化 → 签名变化 → 重新扫描
+    stack.db.execute(
+        "INSERT INTO task(id, task_type, executor, market, source, lock_key, params, handler, status, progress, created_at, finished_at)"
+        " VALUES('t2', 'bars.range', 'tushare.bars.range', 'CN_A', 'manual', 'x', '{}', 'tasks.bars_range', 'SUCCESS', 100, '2024-01-01T00:00:00', '2999-01-02T00:00:00')"
+    )
+    third = stack.client.get("/api/derived/state", params={"market": "CN_A"}).json()["data"]
+    assert third["stale"] is True
+    assert len(calls) == 2, "签名变化后应重新扫描"
 
 
 # ---------------------------------------------------------------------------

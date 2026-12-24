@@ -2,9 +2,11 @@
 
 写入路径：staging（meta 批次）→ validate → commit（单事务）。
 指数/ETF 无市值时不写 instrument_metric 行（不强制打平）。
+市值口径日 = 市场本地最近**已收盘**交易日；有市值源（CN_A）返回空即失败（I-25）。
 """
 from __future__ import annotations
 
+import math
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -12,6 +14,7 @@ from typing import Any
 import pandas as pd
 
 from yafip.config import ConfigService
+from yafip.data import calendar
 from yafip.data.base import DataSource, DataSourceError, FatalDataSourceError
 from yafip.data.market import (
     MARKET_CN_A,
@@ -19,6 +22,7 @@ from yafip.data.market import (
     MARKET_US,
     MarketError,
     infer_asset_type,
+    infer_exchange,
     normalize_symbol,
     require_market,
 )
@@ -29,20 +33,39 @@ from yafip.data.staging import (
     KIND_METRIC,
     StagingStore,
 )
+from yafip.data.tasks.policy import market_closed, market_local_date, market_units
 
 UNIT_KEY = "meta"
 METRIC_KEY_TOTAL_MV = "total_mv"
+# 有市值数据源的市场：meta 同步必须拿到该市场最新市值，拿不到即失败（I-25）
+MARKETS_WITH_MARKET_CAP = {MARKET_CN_A}
+# CN_A 元数据同步前补齐日历的回看窗口（自然日）
+CALENDAR_LOOKBACK_DAYS = 60
 
 
 def _ensure_latest_trade_date(ctx, market: str, source: DataSource, repo: Repository) -> str:
-    today = date.today().isoformat()
-    latest = repo.latest_open_date(market, today)
-    if latest is None:
-        start = (date.today() - timedelta(days=60)).isoformat()
-        ctx.log("INFO", f"交易日历为空，拉取 {start} ~ {today}")
-        df = source.get_calendar(market, start, today)
+    """市值口径日：市场本地「最近已收盘」的交易日（与增量窗口同口径，I-21 / I-25）。
+
+    - 未收盘时截止到市场本地昨日：tushare `daily_basic` 收盘后才发布，盘中取“今天”
+      只会拿到空表（修复前会以 0 行市值报“同步完成”）；
+    - CN_A 先补齐近 60 天日历缺窗：日历平时靠日K任务补，按
+      「元数据 → 白名单 → 日K」顺序运行时 as_of 会停在上一次日K任务补日历的那天。
+    """
+    end = market_local_date(market)
+    if not market_closed(market):
+        end = (date.fromisoformat(end) - timedelta(days=1)).isoformat()
+    latest = repo.latest_open_date(market, end)
+    if latest is not None and market not in MARKETS_WITH_MARKET_CAP:
+        return str(latest)
+
+    start = (date.fromisoformat(end) - timedelta(days=CALENDAR_LOOKBACK_DAYS)).isoformat()
+    if market in MARKETS_WITH_MARKET_CAP:
+        calendar.ensure(ctx, repo.db, repo, source, market, start, end)
+    else:
+        ctx.log("INFO", f"交易日历为空，拉取 {start} ~ {end}")
+        df = source.get_calendar(market, start, end)
         repo.upsert_calendar(market, df.to_dict("records"))
-        latest = repo.latest_open_date(market, today)
+    latest = repo.latest_open_date(market, end)
     if latest is None:
         raise DataSourceError("交易日历为空，无法确定最新交易日")
     return str(latest)
@@ -63,16 +86,28 @@ def _map_codes(df: pd.DataFrame, market: str) -> pd.DataFrame:
     return temp[temp["symbol"].notna()]
 
 
+def _text(value: Any) -> str | None:
+    """CSV 往返后的空值是 NaN（真值），统一归一为 None 再做兜底。"""
+    if value is None or (isinstance(value, float) and math.isnan(value)) or value is pd.NA:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
 def _build_instrument_records(df: pd.DataFrame, market: str) -> list[dict]:
     records = []
+    # 币种与行情表单位同源（market_units）；交易所源未提供时按代码规则推断
+    default_currency = market_units(market)[0]
     for r in df.to_dict("records"):
+        symbol = r["symbol"]
         records.append({
-            "symbol": r["symbol"],
+            "symbol": symbol,
             "name": r.get("name"),
             # 源显式提供的 asset_type 优先；否则按市场代码规则推断（至少区分 STOCK/ETF/INDEX）
-            "asset_type": str(r.get("asset_type") or infer_asset_type(market, r["symbol"])).upper(),
-            "exchange": r.get("exchange"),
-            "currency": r.get("currency"),
+            "asset_type": str(r.get("asset_type") or infer_asset_type(market, symbol)).upper(),
+            # 源显式提供优先；tushare stock_basic 不带这两列（修复前 A 股全库为 NULL）
+            "exchange": _text(r.get("exchange")) or infer_exchange(market, symbol),
+            "currency": _text(r.get("currency")) or default_currency,
             "list_date": r.get("list_date"),
             "delist_date": r.get("delist_date"),
             "status": r.get("list_status") or r.get("status"),
@@ -176,6 +211,13 @@ def _sync(
         raise
     except Exception as exc:  # noqa: BLE001
         raise DataSourceError(f"市值指标获取失败：{exc}") from exc
+    if market in MARKETS_WITH_MARKET_CAP and (df_mv is None or df_mv.empty):
+        # 有市值源返回空 = 当日数据未发布或接口异常：不得以 0 行市值报“同步完成”
+        # （白名单会继续用旧的 instrument_metric，缺失被静默固化，I-25）
+        raise DataSourceError(
+            f"市值指标为空：{as_of} 的市值接口未返回数据（当日数据未发布或接口异常）。"
+            "本次未写入任何元数据，请稍后重跑"
+        )
     mv = _map_codes(df_mv, market) if df_mv is not None else df_mv
     if symbols and mv is not None and not mv.empty:
         mv = mv[mv["symbol"].isin(symbols)]

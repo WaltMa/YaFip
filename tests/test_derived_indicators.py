@@ -184,3 +184,32 @@ def test_duplicate_ids_unknown_kind_and_bad_instance_are_rejected():
         ind.compute([{"kind": "CUSTOM", "id": "c"}], frame)
     with pytest.raises(DerivedParamError, match="对象"):
         ind.compute(["MA"], frame)
+
+
+def test_compute_each_isolates_instance_errors():
+    """compute_each：单实例错误进 errors，其余照常；请求级错误与严格 compute 行为不变。"""
+    frame = make_frame([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    series, errors = ind.compute_each(
+        [
+            {"id": "m5", "kind": "MA", "params": {"N": 5}},
+            {"id": "bad1", "kind": "CCI"},
+            {"id": "bad2", "kind": "MA", "params": {"N": 4}},
+            {"id": "macd", "kind": "MACD", "params": {"fast": 30, "slow": 26, "signal": 9}},
+        ],
+        frame,
+    )
+    assert series["m5"] == [None, None, None, None, 3.0, 4.0, 5.0]
+    assert [item["id"] for item in errors] == ["bad1", "bad2", "macd"]
+    assert [item["index"] for item in errors] == [1, 2, 3]
+    assert "未知指标" in errors[0]["message"]
+    assert "取值应在" in errors[1]["message"]
+    assert "快线" in errors[2]["message"]
+    # 请求级错误仍抛出：元素不是对象 / 可解析实例 id 重复
+    with pytest.raises(DerivedParamError, match="对象"):
+        ind.compute_each(["MA"], frame)
+    with pytest.raises(DerivedParamError, match="重复"):
+        ind.compute_each([{"id": "x", "kind": "MA"}, {"id": "x", "kind": "VOL_MA"}], frame)
+    # 严格 compute 对同类输入仍抛错（导出路径不变）
+    with pytest.raises(DerivedParamError, match="未知指标"):
+        ind.compute([{"kind": "CCI"}], frame)
+    assert ind.compute([{"id": "m5", "kind": "MA", "params": {"N": 5}}], frame) == series

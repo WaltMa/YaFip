@@ -439,3 +439,65 @@ def test_pro_rejects_insecure_api_url_from_db(tmp_path):
         )
     with pytest.raises(FatalDataSourceError, match="api_url 配置不安全"):
         source._pro()
+
+
+def test_interfaces_fail_closed_at_row_limit(tmp_path, monkeypatch):
+    """单接口返回达到 6000 行上限即失败：tushare 截断不报错，静默缺数据比失败危险（I-25）。"""
+    db, config, repo, source = make_source(tmp_path)
+    row = pd.DataFrame({"ts_code": ["000001.SZ"], "trade_date": ["20250102"], "adj_factor": [1.0]})
+    truncated = pd.concat([row] * 6000, ignore_index=True)
+
+    install_pro(monkeypatch, FakePro(stock_basic=truncated))
+    with pytest.raises(DataSourceError, match="6000"):
+        source.get_stock_list("CN_A")
+
+    source._client = None
+    install_pro(monkeypatch, FakePro(daily=truncated))
+    with pytest.raises(DataSourceError, match="6000"):
+        source.get_daily("CN_A", "2025-01-02")
+
+    source._client = None
+    install_pro(monkeypatch, FakePro(adj_factor=truncated))
+    with pytest.raises(DataSourceError, match="6000"):
+        source.get_adj_factor("CN_A", "2025-01-02")
+
+    source._client = None
+    install_pro(monkeypatch, FakePro(daily_basic=truncated))
+    with pytest.raises(DataSourceError, match="6000"):
+        source.get_daily_basic("CN_A", "2025-01-02")
+    db.close_all()
+
+
+def test_call_retries_empty_result_then_succeeds(tmp_path, monkeypatch):
+    """tushare 客户端对 HTTP ≥ 400 静默返回空表：空结果计入 retry_max 预算重试（瞬时 5xx）。"""
+    db, config, repo, source = make_source(tmp_path)
+    config.set_many({"fetch.retry_max": "2"})
+    silence_sleep(monkeypatch)
+    attempts = {"n": 0}
+    frame = pd.DataFrame({"ts_code": ["000001.SZ"], "trade_date": ["20250102"]})
+
+    def empty_once(**_kw):
+        attempts["n"] += 1
+        return frame if attempts["n"] > 1 else pd.DataFrame()
+
+    result = source._call(empty_once, "daily", wait_on_limit=False)
+    assert len(result) == 1
+    assert attempts["n"] == 2
+    db.close_all()
+
+
+def test_call_returns_empty_after_exhausting_retries(tmp_path, monkeypatch):
+    """空结果重试预算耗尽后原样返回空表（不抛错），语义由调用方判定。"""
+    db, config, repo, source = make_source(tmp_path)
+    config.set_many({"fetch.retry_max": "1"})
+    silence_sleep(monkeypatch)
+    attempts = {"n": 0}
+
+    def always_empty(**_kw):
+        attempts["n"] += 1
+        return pd.DataFrame()
+
+    result = source._call(always_empty, "daily", wait_on_limit=False)
+    assert isinstance(result, pd.DataFrame) and result.empty
+    assert attempts["n"] == 2  # 首次 + 1 次重试
+    db.close_all()

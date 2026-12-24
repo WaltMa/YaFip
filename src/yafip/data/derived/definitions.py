@@ -42,10 +42,12 @@ class DefinitionStore:
         self.audit = audit
 
     # -- 自定义指标 ---------------------------------------------------------
-    def list_indicators(self) -> list[dict]:
-        rows = self.db.query(
-            "SELECT * FROM indicator_def WHERE enabled=1 ORDER BY created_at, id"
-        )
+    def list_indicators(self, include_disabled: bool = False) -> list[dict]:
+        """自定义指标列表；include_disabled 供管理页列出已停用项。"""
+        if include_disabled:
+            rows = self.db.query("SELECT * FROM indicator_def ORDER BY created_at, id")
+        else:
+            rows = self.db.query("SELECT * FROM indicator_def WHERE enabled=1 ORDER BY created_at, id")
         return [self._indicator(row) for row in rows]
 
     def get_indicator(self, identifier: str) -> dict | None:

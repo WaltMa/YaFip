@@ -142,3 +142,22 @@ def infer_asset_type(market: str, symbol: str) -> str:
         if code.startswith(("15", "16")):
             return "ETF"
     return "STOCK"
+
+
+# CN_A 代码后缀 → 交易所（tushare stock_basic 不带 exchange 列，按后缀判定）
+_CN_A_EXCHANGES = {"SH": "SSE", "SZ": "SZSE", "BJ": "BSE"}
+
+
+def infer_exchange(market: str, symbol: str) -> str | None:
+    """推断交易所（executor 边界，纯函数）：源未提供 exchange 时的兜底。
+
+    - CN_A：按代码后缀 SH→SSE、SZ→SZSE、BJ→BSE；
+    - HK：SEHK；
+    - US：NYSE/NASDAQ 等无法由代码判定 → None（仅源显式提供时才有值）。
+    """
+    require_market(market)
+    if market == MARKET_CN_A:
+        return _CN_A_EXCHANGES.get(str(symbol or "").rsplit(".", 1)[-1].upper())
+    if market == MARKET_HK:
+        return "SEHK"
+    return None

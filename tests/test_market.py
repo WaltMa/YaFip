@@ -9,6 +9,7 @@ from yafip.data.market import (
     MarketError,
     display_symbol,
     infer_asset_type,
+    infer_exchange,
     market_of_symbol,
     normalize_symbol,
     validate_symbol,
@@ -126,3 +127,15 @@ def test_validate_us_rejects_cross_market_suffix():
         validate_symbol(MARKET_US, "00700.HK")
     assert validate_symbol(MARKET_US, "BRK.B") == "BRK.B"
     assert validate_symbol(MARKET_US, "^VIX") == "^VIX"
+
+
+def test_infer_exchange():
+    """源未提供 exchange 时的兜底（tushare stock_basic 不带该列）。"""
+    assert infer_exchange(MARKET_CN_A, "600519.SH") == "SSE"
+    assert infer_exchange(MARKET_CN_A, "000001.SZ") == "SZSE"
+    assert infer_exchange(MARKET_CN_A, "920001.BJ") == "BSE"
+    assert infer_exchange(MARKET_HK, "00700.HK") == "SEHK"
+    # US 多交易所无法由代码判定
+    assert infer_exchange(MARKET_US, "AAPL") is None
+    with pytest.raises(MarketError):
+        infer_exchange("JP", "7203.T")

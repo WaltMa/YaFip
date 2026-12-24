@@ -259,24 +259,58 @@ class StagingStore:
         validated_at: str | None = None,
         applied_at: str | None = None,
     ) -> None:
-        manifest = self._load_manifest(dataset, market, batch_id)
-        if manifest is None or file_name not in manifest["units"]:
+        missing = self._mark_units_status(
+            dataset, market, batch_id, [file_name], status,
+            error=error, validated_at=validated_at, applied_at=applied_at,
+        )
+        if missing:
             raise StagingError(f"staging 单元不存在：{batch_id}/{file_name}")
-        unit = manifest["units"][file_name]
-        unit["status"] = status
-        if error is not None:
-            unit["error"] = error
-        # 时间戳默认取当前：生产路径（fetcher/meta）不传也能在批次表留痕
-        if validated_at is None and status == VALIDATED:
-            validated_at = now_iso()
-        if applied_at is None and status == APPLIED:
-            applied_at = now_iso()
-        if validated_at:
-            unit["validated_at"] = validated_at
-        if applied_at:
-            unit["applied_at"] = applied_at
-        self._save_manifest(dataset, market, batch_id, manifest)
-        self._sync_batch_table(batch_id, manifest)
+
+    def _mark_units_status(
+        self,
+        dataset: str,
+        market: str,
+        batch_id: str,
+        file_names: list[str],
+        status: str,
+        *,
+        error: str | None = None,
+        validated_at: str | None = None,
+        applied_at: str | None = None,
+    ) -> list[str]:
+        """同批次多个单元一次性改状态：manifest 只读、写各一次，返回批次中不存在的单元名。
+
+        逐单元改状态时每次都要重写整份 manifest（O(N²)）：万级单元的批次提交后
+        标 applied 要几十分钟。其余单元照常标记；调用方决定如何处理缺失单元。
+        """
+        manifest = self._load_manifest(dataset, market, batch_id)
+        if manifest is None:
+            return list(file_names)
+        now = now_iso()
+        missing: list[str] = []
+        touched = False
+        for file_name in file_names:
+            unit = manifest["units"].get(file_name)
+            if unit is None:
+                missing.append(file_name)
+                continue
+            unit["status"] = status
+            if error is not None:
+                unit["error"] = error
+            # 时间戳默认取当前：生产路径（fetcher/meta）不传也能在批次表留痕
+            if validated_at is None and status == VALIDATED:
+                validated_at = now
+            if applied_at is None and status == APPLIED:
+                applied_at = now
+            if validated_at:
+                unit["validated_at"] = validated_at
+            if applied_at:
+                unit["applied_at"] = applied_at
+            touched = True
+        if touched:
+            self._save_manifest(dataset, market, batch_id, manifest)
+            self._sync_batch_table(batch_id, manifest)
+        return missing
 
     # ------------------------------------------------------------------
     # 校验
@@ -407,6 +441,14 @@ class StagingStore:
                 currency=currency, vol_unit=vol_unit, amount_unit=amount_unit,
             )
 
+    @staticmethod
+    def _group_by_batch(units: list[tuple[Path, str]]) -> dict[str, list[str]]:
+        """按批次归并单元文件名（保持首次出现顺序）。"""
+        grouped: dict[str, list[str]] = {}
+        for csv_path, _kind in units:
+            grouped.setdefault(csv_path.parent.name, []).append(csv_path.name)
+        return grouped
+
     def _commit_locked(
         self,
         dataset: str,
@@ -419,14 +461,17 @@ class StagingStore:
         vol_unit: str | None,
         amount_unit: str | None,
     ) -> int:
-        batches: set[str] = set()
+        grouped = self._group_by_batch(units)
         try:
             with self.db.tx():
+                manifests: dict[str, dict | None] = {}
                 for csv_path, kind in units:
                     batch_id = csv_path.parent.name
-                    batches.add(batch_id)
-                    manifest = self._load_manifest(dataset, market, batch_id)
-                    if manifest is None:
+                    # 同批次 manifest 只读一次：万级单元逐个重解析整份 manifest，
+                    # 会把写事务白白拖长到十分钟级（期间持有 SQLite 写锁，其它线程写入超时）
+                    if batch_id not in manifests:
+                        manifests[batch_id] = self._load_manifest(dataset, market, batch_id)
+                    if manifests[batch_id] is None:
                         raise StagingError(f"batch 不存在：{batch_id}（{csv_path.name}）")
                     df = pd.read_csv(csv_path)
                     if kind == KIND_BARS:
@@ -449,32 +494,31 @@ class StagingStore:
                             )
         except Exception as exc:  # noqa: BLE001
             # 回滚由 tx() 负责；标记失败单元，文件保留供人工核对与重跑
-            for csv_path, _kind in units:
+            for batch_id, file_names in grouped.items():
                 try:
-                    self.mark_unit_status(
-                        dataset, market, csv_path.parent.name, csv_path.name, FAILED,
-                        error=str(exc)[:500],
+                    self._mark_units_status(
+                        dataset, market, batch_id, file_names, FAILED, error=str(exc)[:500],
                     )
-                except StagingError:
+                except Exception:  # noqa: BLE001 - 回滚已完成；标记只是尽力而为，不得掩盖原始错误
                     pass
             raise StagingError(f"staging 提交失败（已回滚）：{exc}") from exc
 
         # COMMIT 成功后才标 applied：若在 COMMIT 前写 manifest，断电/硬杀会留下
         # “已 applied 但 DB 无数据”的假象，下次增量会跳过该日并推进水位 → 永久数据空洞。
         # 该循环必须在回滚 try 之外：数据已提交，标记失败只能告警，绝不能反报“已回滚”。
+        # 按批次一次性标记（_mark_units_status）：逐单元重写整份 manifest 是 O(N²)。
         mark_errors: list[str] = []
-        for csv_path, _kind in units:
+        for batch_id, file_names in grouped.items():
             try:
-                self.mark_unit_status(
-                    dataset, market, csv_path.parent.name, csv_path.name, APPLIED,
-                    applied_at=now_iso(),
-                )
+                missing = self._mark_units_status(dataset, market, batch_id, file_names, APPLIED)
             except Exception as exc:  # noqa: BLE001 - 提交结果不可被状态标记失败改写
-                mark_errors.append(f"{csv_path.name}: {type(exc).__name__}: {exc}")
+                mark_errors.extend(f"{name}: {type(exc).__name__}: {exc}" for name in file_names)
+                continue
+            mark_errors.extend(f"{name}: StagingError: staging 单元不存在" for name in missing)
         if mark_errors and self.audit is not None:
             try:
                 self.audit.write(
-                    "staging.mark_applied_failed", ",".join(sorted(batches)),
+                    "staging.mark_applied_failed", ",".join(sorted(grouped)),
                     "; ".join(mark_errors)[:500],
                 )
             except Exception:  # noqa: BLE001 - 告警失败不影响提交结果
@@ -482,7 +526,7 @@ class StagingStore:
         if self.audit is not None:
             try:
                 self.audit.write(
-                    "staging.commit", ",".join(sorted(batches)),
+                    "staging.commit", ",".join(sorted(grouped)),
                     f"units={len(units)} market={market}",
                 )
             except Exception:  # noqa: BLE001 - 审计写失败不得反报已成功的提交

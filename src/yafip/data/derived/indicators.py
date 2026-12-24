@@ -17,9 +17,12 @@ import pandas as pd
 from yafip.data.derived.errors import DerivedParamError
 
 INDICATOR_START = "2005-01-01"
-# 内置公式 / 指标定义版本：口径变更时递增，参与 data_version 计算
-CONFIG_VERSION = "futu-1"
+# 内置公式 / 指标定义 / 原始层指纹组成版本：任一口径变更时必须递增。
+# 参与 data_version 计算，并用于过期判定（derived_state.config_version 与当前值
+# 不一致即视为过期，避免指纹算法升级后新旧指纹不可比却不被发现）。
+CONFIG_VERSION = "futu-2"
 INDICATOR_SAMPLE_BARS = 60
+MACD_ORDER_MESSAGE = "MACD 的快线周期 fast 必须小于慢线周期 slow"
 
 
 # ---------------------------------------------------------------------------
@@ -107,7 +110,7 @@ def _enough(index: pd.Index, count: int) -> pd.Series:
 
 def _macd(frame: pd.DataFrame, params: dict) -> dict[str, pd.Series]:
     if params["fast"] >= params["slow"]:
-        raise DerivedParamError("MACD 的快线周期 fast 必须小于慢线周期 slow")
+        raise DerivedParamError(MACD_ORDER_MESSAGE)
     # 富途口径：价格源为平均指数 DI=(最高+最低+2×收盘)/4
     average = (frame["high"] + frame["low"] + 2.0 * frame["close"]) / 4.0
     dif = ema(average, params["fast"]) - ema(average, params["slow"])
@@ -288,32 +291,98 @@ def instance_columns(instances: list[dict[str, Any]]) -> list[tuple[str, str | N
     return columns
 
 
-def compute(instances: list[dict[str, Any]], bars: pd.DataFrame, *, exprs: dict[str, str] | None = None) -> dict:
-    """按指标实例计算并返回序列。
-
-    bars 需含 bar_date / open / high / low / close / vol / amount，价格列必须是
-    当前展示口径（raw / qfq / hfq）的序列。自定义指标通过 exprs（def_id → 表达式）提供公式。
-    单输出指标返回与行情等长的数组；多输出指标返回以子线名为键的对象。
-    """
-    instance_columns(instances)  # 先整体校验类型、参数与实例 id 是否重复
+def _indicator_frame(bars: pd.DataFrame) -> tuple[pd.DataFrame, np.ndarray]:
+    """行情列 float64 化（构造指标计算输入帧）与日期数组。"""
     frame = pd.DataFrame(
         {name: bars[name].astype("float64").reset_index(drop=True) for name in ("open", "high", "low", "close", "vol", "amount")}
     )
     dates = bars["bar_date"].astype(str).reset_index(drop=True).to_numpy(dtype=object)
-    result: dict[str, Any] = {}
-    for instance in instances:
-        kind, params, key, outputs = _resolve(instance)
-        if kind == "CUSTOM":
-            from yafip.data.derived import dsl  # 延迟导入：dsl 复用本模块的基础函数
+    return frame, dates
 
-            expr = (exprs or {}).get(str(instance.get("def_id") or ""))
-            if not expr:
-                raise DerivedParamError("自定义指标缺少 def_id 或定义不存在")
-            result[key] = _to_list(dsl.evaluate(expr, frame), dates)
-        elif outputs == [None]:
-            computed = BUILTIN_BY_KIND[kind]["compute"](frame, params)
-            result[key] = _to_list(next(iter(computed.values())), dates)
-        else:
-            computed = BUILTIN_BY_KIND[kind]["compute"](frame, params)
-            result[key] = {name: _to_list(computed[name], dates) for name in outputs}
-    return result
+
+def _compute_instance(
+    instance: dict[str, Any], frame: pd.DataFrame, dates: np.ndarray, exprs: dict[str, str] | None
+) -> tuple[str, Any]:
+    kind, params, key, outputs = _resolve(instance)
+    if kind == "CUSTOM":
+        from yafip.data.derived import dsl  # 延迟导入：dsl 复用本模块的基础函数
+
+        expr = (exprs or {}).get(str(instance.get("def_id") or ""))
+        if not expr:
+            raise DerivedParamError("自定义指标缺少 def_id 或定义不存在")
+        return key, _to_list(dsl.evaluate(expr, frame), dates)
+    computed = BUILTIN_BY_KIND[kind]["compute"](frame, params)
+    if outputs == [None]:
+        return key, _to_list(next(iter(computed.values())), dates)
+    return key, {name: _to_list(computed[name], dates) for name in outputs}
+
+
+def _compute_each(
+    instances: list[dict[str, Any]], bars: pd.DataFrame, *, exprs: dict[str, str] | None
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[DerivedParamError]]:
+    """compute_each 的内部实现：额外返回与 errors 对齐的原始异常（compute 严格模式重抛用）。"""
+    if not isinstance(instances, list):
+        raise DerivedParamError("indicators 必须是 JSON 数组")
+    for instance in instances:
+        if not isinstance(instance, dict):
+            raise DerivedParamError("指标实例必须是对象")
+    keys: set[str] = set()
+    for instance in instances:
+        try:
+            _kind, _params, key, _outputs = _resolve(instance)
+        except DerivedParamError:
+            continue  # 无法解析的实例不参与查重，进入逐实例错误
+        if key in keys:
+            raise DerivedParamError(f"指标实例 id 重复：{key}")
+        keys.add(key)
+    frame, dates = _indicator_frame(bars)
+    series: dict[str, Any] = {}
+    errors: list[dict[str, Any]] = []
+    raised: list[DerivedParamError] = []
+    for index, instance in enumerate(instances):
+        try:
+            key, value = _compute_instance(instance, frame, dates, exprs)
+        except DerivedParamError as exc:
+            errors.append(
+                {
+                    "index": index,
+                    "id": str(instance.get("id")) if instance.get("id") else None,
+                    "kind": str(instance.get("kind") or ""),
+                    "message": str(exc),
+                }
+            )
+            raised.append(exc)
+            continue
+        series[key] = value
+    return series, errors, raised
+
+
+def compute_each(
+    instances: list[dict[str, Any]], bars: pd.DataFrame, *, exprs: dict[str, str] | None = None
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """按指标实例逐个计算：单个实例失败只记入 errors，不影响其他实例。
+
+    bars 需含 bar_date / open / high / low / close / vol / amount，价格列必须是
+    当前展示口径（raw / qfq / hfq）的序列。自定义指标通过 exprs（def_id → 表达式）提供公式。
+    单输出指标返回与行情等长的数组；多输出指标返回以子线名为键的对象。
+    errors 元素为 {index, id, kind, message}（中文原因）；请求级错误仍抛
+    DerivedParamError：instances 不是数组、元素不是对象、可解析实例的 id 重复。
+    """
+    series, errors, _raised = _compute_each(instances, bars, exprs=exprs)
+    return series, errors
+
+
+def compute(instances: list[dict[str, Any]], bars: pd.DataFrame, *, exprs: dict[str, str] | None = None) -> dict:
+    """严格计算：任一实例失败即抛出原始异常（导出与内部校验路径使用）。"""
+    series, errors, raised = _compute_each(instances, bars, exprs=exprs)
+    if errors:
+        raise raised[0]
+    return series
+
+
+def validate_semantics(instances: list[dict[str, Any]]) -> None:
+    """参数间约束校验（供导出等必须在流式开始前拦截的路径预检）：MACD fast 必须 < slow。"""
+    for instance in instances:
+        kind, params, _key, _outputs = _resolve(instance)
+        if kind == "MACD" and params["fast"] >= params["slow"]:
+            raise DerivedParamError(MACD_ORDER_MESSAGE)

@@ -9,6 +9,7 @@ import pytest
 
 from conftest import make_db
 
+from yafip.core.audit import AuditService
 from yafip.data.market import MARKET_CN_A
 from yafip.data.repository import Repository
 from yafip.data.staging import (
@@ -133,14 +134,15 @@ def test_commit_result_not_rewritten_when_applied_marking_fails(tmp_path, monkey
         df=_bars_df(), params_snapshot={},
     )
     store.mark_unit_status(DATASET_BARS, MARKET, "b-mark-fail", csv.name, VALIDATED)
-    real = store.mark_unit_status
+    # 提交后按批次一次性标记（_mark_units_status）；在该接缝上注入写失败
+    real = store._mark_units_status
 
-    def flaky(dataset, market, batch_id, file_name, status, **kwargs):
+    def flaky(dataset, market, batch_id, file_names, status, **kwargs):
         if status == APPLIED:
             raise PermissionError("manifest 正被并发读者占用")
-        return real(dataset, market, batch_id, file_name, status, **kwargs)
+        return real(dataset, market, batch_id, file_names, status, **kwargs)
 
-    monkeypatch.setattr(store, "mark_unit_status", flaky)
+    monkeypatch.setattr(store, "_mark_units_status", flaky)
     committed = store.commit_units(
         DATASET_BARS, MARKET, [(csv, KIND_BARS)],
         source="tushare", currency="CNY", vol_unit="手", amount_unit="千元",
@@ -149,6 +151,86 @@ def test_commit_result_not_rewritten_when_applied_marking_fails(tmp_path, monkey
     assert repo.bar_count() == 1, "标记失败不得回滚已提交数据"
     manifest = json.loads((csv.parent / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["units"][csv.name]["status"] == VALIDATED
+    # 批次表不得被误记为 applied（标记未落盘）
+    assert db.query_one("SELECT status FROM staging_batch WHERE batch_id='b-mark-fail'")["status"] == "validated"
+
+
+def test_commit_marks_applied_in_bulk_per_batch(tmp_path, monkeypatch):
+    """回归：提交阶段同批次 manifest 只读一次、标 applied 只重写一次。
+
+    修复前每个单元都重新解析并在标 applied 时重写整份 manifest（O(N²)），
+    1.1 万单元的批次光标记就要 20+ 分钟，且事务内多出的解析时间持有 SQLite 写锁。
+    """
+    db, repo, store = make_store(tmp_path)
+    units = []
+    for index in range(5):
+        csv = store.write_unit(
+            batch_id="b-bulk", task_id="t1", task_type="bars.range",
+            executor="tushare.bars.range", source="tushare", market=MARKET,
+            dataset=DATASET_BARS, unit_key=f"2025-01-0{index + 1}", kind=KIND_BARS,
+            df=_bars_df(day=f"2025-01-0{index + 1}"), params_snapshot={},
+        )
+        store.mark_unit_status(DATASET_BARS, MARKET, "b-bulk", csv.name, VALIDATED)
+        units.append((csv, KIND_BARS))
+    real_load, real_save = store._load_manifest, store._save_manifest
+    loads: list[str] = []
+    saves: list[str] = []
+    monkeypatch.setattr(
+        store, "_load_manifest",
+        lambda dataset, market, batch_id: (loads.append(batch_id), real_load(dataset, market, batch_id))[1],
+    )
+    monkeypatch.setattr(
+        store, "_save_manifest",
+        lambda dataset, market, batch_id, manifest: (saves.append(batch_id), real_save(dataset, market, batch_id, manifest))[1],
+    )
+
+    committed = store.commit_units(
+        DATASET_BARS, MARKET, units, source="tushare", currency="CNY", vol_unit="手", amount_unit="千元",
+    )
+    assert committed == 5 and repo.bar_count() == 5
+    # 事务内存在性检查读 1 次 + 提交后标记读 1 次；写只在标记时发生 1 次
+    assert loads == ["b-bulk", "b-bulk"]
+    assert saves == ["b-bulk"]
+    manifest = json.loads((units[0][0].parent / "manifest.json").read_text(encoding="utf-8"))
+    assert all(unit["status"] == APPLIED and unit["applied_at"] for unit in manifest["units"].values())
+    assert db.query_one("SELECT status FROM staging_batch WHERE batch_id='b-bulk'")["status"] == "applied"
+
+
+def test_commit_bulk_mark_reports_missing_unit_without_failing_commit(tmp_path):
+    """单元名不在 manifest 中：数据照常提交，仅该单元计入告警，其余单元正常标 applied。"""
+    db, repo, store = make_store(tmp_path)
+    first = store.write_unit(
+        batch_id="b-missing", task_id="t1", task_type="bars.range",
+        executor="tushare.bars.range", source="tushare", market=MARKET,
+        dataset=DATASET_BARS, unit_key="2025-01-02", kind=KIND_BARS,
+        df=_bars_df(), params_snapshot={},
+    )
+    second = store.write_unit(
+        batch_id="b-missing", task_id="t1", task_type="bars.range",
+        executor="tushare.bars.range", source="tushare", market=MARKET,
+        dataset=DATASET_BARS, unit_key="2025-01-03", kind=KIND_BARS,
+        df=_bars_df(day="2025-01-03"), params_snapshot={},
+    )
+    for csv in (first, second):
+        store.mark_unit_status(DATASET_BARS, MARKET, "b-missing", csv.name, VALIDATED)
+    # 人为把 second 的登记从 manifest 里摘掉（模拟外部改坏 manifest）
+    manifest = json.loads((second.parent / "manifest.json").read_text(encoding="utf-8"))
+    del manifest["units"][second.name]
+    (second.parent / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+    store.audit = AuditService(db)
+    committed = store.commit_units(
+        DATASET_BARS, MARKET, [(first, KIND_BARS), (second, KIND_BARS)],
+        source="tushare", currency="CNY", vol_unit="手", amount_unit="千元",
+    )
+    assert committed == 2
+    assert repo.bar_count() == 2, "数据已提交，不因单个单元登记缺失而回滚"
+    statuses = {name: unit["status"] for name, unit in json.loads(
+        (first.parent / "manifest.json").read_text(encoding="utf-8"))["units"].items()}
+    assert statuses == {first.name: APPLIED}
+    warning = db.query_one("SELECT * FROM audit_log WHERE action='staging.mark_applied_failed'")
+    assert warning is not None and second.name in warning["detail"]
+    assert warning["target"] == "b-missing"
 
 
 def test_validate_bars_rules(tmp_path):

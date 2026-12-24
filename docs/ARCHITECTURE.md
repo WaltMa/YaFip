@@ -21,7 +21,7 @@ web/ (UMD 前端) ──fetch──> api/ (FastAPI 路由，含 /api/derived/*)
 
 - **api/**：只做参数校验与响应包装（`ok/page/ApiError`），不含业务；跨站写请求有 Origin 校验。
 - **core/**：`src/yafip/core/db.py` 线程本地连接 + `tx()`（BEGIN IMMEDIATE）；`src/yafip/core/task_center.py` 通用任务状态机 + 限流；`audit/sse/lifecycle`。
-- **data/**：业务与数据源；`src/yafip/data/repository.py` 是原始层及多张业务表的统一 DB 访问入口，其中行情/元数据写方法只由 staging 调用。它不是全仓唯一 DB 写入者：派生表由 `src/yafip/data/derived/repository.py` 等派生层模块写入，任务、审计、配置和 staging 等也各有明确写入边界。
+- **data/**：业务与数据源；`src/yafip/data/repository.py` 是原始层及多张业务表的统一 DB 访问入口，其中行情/元数据写方法只由 staging 调用。它不是全仓唯一 DB 写入者：派生表由 `src/yafip/data/derived/repository.py` 等派生层模块写入，任务、审计、配置和 staging 等也各有明确写入边界。`src/yafip/data/calendar.py` 是交易日历补齐的共用实现（日K任务与 meta 同步共用，只依赖 db/repository，避免 tasks ↔ fetcher 循环导入）。
 - **data/derived/**：派生层——由原始层可重算的下游产物；`adjuster/aggregate` 算前复权与 D/W/M/Q/Y，`indicators/dsl` 实时算指标，`state/repository` 管指纹、版本与写入（复用 staging 的 `commit_lock`），`service` 编排重建任务与取数。
 - **data/tasks/**：任务 handler（元数据/白名单/日K/派生重建），按数据源绑定独立 Fetcher。
 - **分层边界**：原始层只经 staging 三段式写入（I-01，I-24 澄清派生表不属该约束）；派生层只由 `derived.rebuild` 任务重建，指标不落库。
@@ -55,7 +55,7 @@ web/ (UMD 前端) ──fetch──> api/ (FastAPI 路由，含 /api/derived/*)
 - 复权价查询时用 CTE（`repository.daily_query`），LEFT JOIN + anchor 兜底（无因子不丢行）；
 - 元数据全量、日 K 仅白名单（incremental 强制；range 显式 symbols 豁免）；
 - 派生层覆盖所有有原始 bar 的标的（含 `bars.range` 补过的非白名单标的），策略标的池仍默认取白名单；
-- `derived_bar` 每行带 `data_version = hash(raw_fingerprint + anchor_factor + config_version)`；原始层指纹涵盖 bars 行数/最大日期、七列行情内容（含 `pre_close`）、单位列、有效因子行数/最大日期及内容；按列缩放、单位列去重及有效因子规则见 `docs/DATA_DICTIONARY.md` 的 `derived_state` 说明（实现：`src/yafip/data/derived/state.py`）；过期（`stale`）由读路径比对当前指纹得到，不自动重建。
+- `derived_bar` 每行带 `data_version = hash(raw_fingerprint + anchor_factor + config_version)`；原始层指纹涵盖 bars 行数/最大日期、七列行情内容（含 `pre_close`）、单位列、有效因子行数/最大日期及内容；按列缩放、单位列去重及有效因子规则见 `docs/DATA_DICTIONARY.md` 的 `derived_state` 说明（实现：`src/yafip/data/derived/state.py`）；过期（`stale`）由读路径比对当前指纹与 `config_version`（口径版本，指纹组成/公式变更必须递增）得到，不自动重建。`state_summary` 的全市场指纹扫描按签名（行数/最大日期/最近成功日 K 任务/版本）缓存，口径不一致时直接判过期、不做扫描。
 
 ## 3. 任务生命周期
 
@@ -71,7 +71,11 @@ POST /api/tasks {task_type, executor, market, params}
       → 抓取(网络IO, 限频) → staging.write_unit(created)
       → validate_unit（OHLC/日期/白名单合规/单位…；FACTOR 因子必须 >0）
       → 通过 → mark VALIDATED        # I-01：kill 后可复用（fetcher/meta 均实现）
-      → 全部单元完成 → commit_units（单事务 upsert；COMMIT 成功后才标 applied，跨 batch，单写队列 _COMMIT_LOCK）
+      → 分段提交（fetcher.run）：每累积 CHUNK_COMMIT_UNITS=1000 个单元提交一段，段内 batch_id 独立——
+        单批 manifest 规模与单次写事务时长被封顶（逐单元重写 manifest 的总成本 O(N²)→O(N)；写锁秒级），
+        中断时已提交段已落库、重跑按 applied 跳过，未提交段按 validated 复用；
+        commit_units 单事务 upsert，COMMIT 成功后才标 applied（I-18），跨 batch，单写队列 _COMMIT_LOCK；
+        同批次 manifest 只读一次、applied 按批次一次性标记
   → 仅 bars.incremental 且整次无失败且未带显式 symbols → sync_state.last_trade_date 推进到窗口最后开市日
   → 任务 SUCCESS（守卫 UPDATE 生效）→ success_hooks：staging.cleanup_succeeded 自动清理
     （读 sync_state 水位，保留规则与手动 /api/system/cleanup 相同；回调异常仅 WARN，不影响任务状态）
@@ -84,7 +88,8 @@ POST /api/tasks {task_type, executor, market, params}
 - 未收盘截止到最近一个已收盘的开市日（按市场本地时区+时间判定，US 不依赖服务器日期）；增量带显式 symbols 不推进整市场水位；水位已最新（start>end）时空窗口 no-op 成功（I-21）。
 - 源有数据但 0 命中时，目标标的均已知则按上市前/停牌/退市等合法无成交跳过；存在源不覆盖标的才判失败且不推水位（I-21）。
 - akshare 单标的失败只跳过该标的，失败清单经 `df.attrs["failed_symbols"]` 传出并汇总进任务结果 `result["failed_symbols"]`（任务详情可见），水位仍推进（避免退市标卡死整市场）；缺失数据用日K区间/修复或质量页一键补缺。
-- 交易日历只按缺失窗口补拉（tushare dense 10 年分段逐段落库、重跑只拉剩余段；akshare sparse >31 天判洞）；增量推进水位前做密度守卫——跨度 >1 年且 <150 交易日/年时不推进水位并写任务 message「日历疑似空洞」（I-22）。
+- 交易日历只按缺失窗口补拉（tushare dense 10 年分段逐段落库、重跑只拉剩余段；akshare sparse >31 天判洞）；增量推进水位前做密度守卫——跨度 >1 年且 <150 交易日/年时不推进水位并写任务 message「日历疑似空洞」（I-22）。实现于 `src/yafip/data/calendar.py`（`Fetcher._ensure_calendar` 等为薄委托，meta 同步复用）；dense 源回填/补洞时某段抓取后仍有缺失即任务失败——tushare 客户端对 HTTP ≥ 400 返回空表而不抛异常，静默留洞会让水位越过未抓取的交易日；纯尾部请求源未返回数据时只写 WARN（I-25）。
+- meta 同步（CN_A）：市值口径日 `as_of` = 市场本地最近**已收盘**交易日（与增量窗口同口径），同步前先补齐近 60 天日历缺窗；市值接口返回空即任务失败，不以 0 行市值报成功（I-25）。
 
 ### 3.1 辅助任务（直连提交）
 
@@ -127,7 +132,7 @@ ExecutorSpec(name, task_type, source, markets, handler, params_schema, implement
 - `web/app.js`：ROUTES（`#/data/fetch` 即「任务提交」）、菜单、SSE（`/api/tasks/stream` → `yafip-task` 事件）、`Y.api/Y.qs/Y.useApi`。
 - 页面注册 `Y.pages.xxx`：overview/data_source/data_fetch(任务提交)/data_explore/data_kline/data_quality/data_whitelist/tasks/task_detail/system_settings/system_audit/system_about；数据源页面注册 key 为 `data_source`，路由为 `#/data/source`。
 - 动态任务表单按 `GET /api/executors` 的 `params_schema` 渲染。
-- `web/pages/kline.js` 用 `web/vendor/echarts.js` 画主图（candlestick + MA/BOLL）、成交量副图与可切换的 MACD/KDJ/RSI；指标参数与实例由 `Y.klineChart` 暴露，冒烟测试据此做契约断言。派生 API 集中在 `src/yafip/api/routes_derived.py`（`/api/derived/kline|indicators|profiles|rebuild|state|export`）。
+- `web/pages/kline.js` 用 `web/vendor/echarts.js` 画主图（candlestick + MA/BOLL）、成交量副图与可切换的 MACD/KDJ/RSI/自定义指标；指标参数与实例由 `Y.klineChart` 暴露，冒烟测试据此做契约断言。派生 API 集中在 `src/yafip/api/routes_derived.py`（`/api/derived/kline|indicators|profiles|rebuild|state|export`）。`/api/derived/kline` 对单个指标实例的参数/表达式错误做实例级隔离（HTTP 200 + `indicator_errors`，行情照常返回，导出仍严格校验）；`/api/derived/indicators` 支持 `include_disabled=1` 返回停用项供管理列表。
 
 ## 8. 错误码（src/yafip/api/responses.py）
 

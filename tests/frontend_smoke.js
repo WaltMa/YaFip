@@ -555,6 +555,49 @@ if (klineSrc.indexOf("/derived/profiles") < 0) fail("kline.js 应接入看盘模
 if (klineSrc.indexOf("[symbol, notBuilt]") < 0) {
   fail("kline.js 的 echarts 初始化 effect 依赖应包含 [symbol, notBuilt]，否则选中标的后 K 线区域空白");
 }
+// 指标实例隔离：单个指标报错时展示警告并保留图表，而不是清空整图
+if (klineSrc.indexOf("indicator_errors") < 0) fail("kline.js 应展示 indicator_errors 警告而不是清空图表");
+if (klineSrc.indexOf("快线周期应小于慢线周期") < 0) fail("指标抽屉应行内提示 MACD fast 需小于 slow");
+if (klineSrc.indexOf("appliedProfilesRef") < 0) fail("kline.js 应在「市场+周期」组合首次进入时自动套用默认模板");
+// tooltip 格式化与容器自适应
+const kchart = Y.klineChart;
+const kfixture = FIXTURES.find(function (pair) { return pair[0] === "/derived/kline"; })[1];
+if (typeof kchart.formatVol !== "function" || typeof kchart.formatPct !== "function") {
+  fail("Y.klineChart 应暴露 tooltip 数值格式化纯函数（formatVol / formatPct）");
+}
+if (kchart.formatVol(29000) !== "2.9万" || kchart.formatVol(123456789) !== "1.23亿" || kchart.formatVol(999) !== "999") {
+  fail("formatVol 应做万/亿换算并去尾零，实际 " + kchart.formatVol(29000) + " / " + kchart.formatVol(123456789));
+}
+if (kchart.formatPct(1.5) !== "+1.50%" || kchart.formatPct(-0.4) !== "-0.40%" || kchart.formatPct(null) !== "-") {
+  fail("formatPct 应带符号与百分号，空值为 -");
+}
+const tooltipText = kchart.tooltipHTML(
+  [{ dataIndex: 0, axisValue: "2024-01-02", seriesName: "MA5", value: 1701.25, marker: "<m>" }],
+  kfixture.items
+);
+if (tooltipText.indexOf("2024-01-02") < 0 || tooltipText.indexOf("开：") < 0 || tooltipText.indexOf("MA5") < 0) {
+  fail("tooltipHTML 应包含日期、开高低收与指标行");
+}
+const tooltipOption = kchart.buildOption(kfixture.items, kfixture.indicator_series, kchart.defaultMain(), "VOL");
+if (typeof tooltipOption.tooltip.formatter !== "function") fail("K线图 tooltip 应提供中文格式化 formatter");
+if (klineSrc.indexOf("ResizeObserver") < 0) fail("K线图应监听容器尺寸变化（ResizeObserver）");
+// 副图自定义指标：请求形状与渲染分支
+const customSubReq = kchart.indicatorRequest(kchart.defaultMain(), "ind_abc123", kchart.defaultSubParams());
+const subInst = customSubReq.find(function (i) { return i.id === "sub"; });
+if (!subInst || subInst.kind !== "CUSTOM" || subInst.def_id !== "ind_abc123") {
+  fail("副图选择自定义指标时请求应带 kind=CUSTOM 与 def_id");
+}
+const customOption = kchart.buildOption(
+  kfixture.items, Object.assign({}, kfixture.indicator_series, { sub: [1.0, 2.0] }),
+  kchart.defaultMain(), "ind_abc123", ["#f00", "#0f0", "#00f"], "#1677ff", "我的指标"
+);
+const customLine = customOption.series.find(function (s) { return s.name === "我的指标"; });
+if (!customLine || customLine.data.length !== 2 || customLine.xAxisIndex !== 2) {
+  fail("副图自定义指标应渲染在副图网格的单线");
+}
+if (klineSrc.indexOf("自定义副图") < 0) fail("工具栏应提供自定义副图选择入口");
+if (klineSrc.indexOf("自定义指标管理") < 0) fail("指标抽屉应提供自定义指标管理列表");
+if (klineSrc.indexOf("include_disabled") < 0) fail("kline.js 拉取指标定义应带 include_disabled 以覆盖停用项");
 
 if (failures) {
   process.exit(1);

@@ -163,15 +163,20 @@ class DerivedRepository:
         return [dict(row) for row in rows]
 
     def state_totals(self, market: str) -> dict[str, dict]:
-        """按周期聚合已构建情况：标的数、行数、最后构建时间、最晚构建到的日期、数据版本。"""
+        """按周期聚合已构建情况：标的数、行数、最后构建时间、最晚构建到的日期、数据版本、口径过期数。"""
         totals: dict[str, dict] = {}
         for row in self.states(market):
             period = str(row["period"])
             item = totals.setdefault(
                 period,
-                {"symbols": 0, "rows": 0, "last_built_at": "", "first_built_at": "", "built_through": "", "data_version": None},
+                {
+                    "symbols": 0, "rows": 0, "last_built_at": "", "first_built_at": "",
+                    "built_through": "", "data_version": None, "config_stale": 0,
+                },
             )
             item["symbols"] += 1
+            if str(row["config_version"] or "") != state.CONFIG_VERSION:
+                item["config_stale"] += 1
             item["rows"] += int(row["row_count"] or 0)
             built_at = str(row["last_built_at"] or "")
             if built_at > item["last_built_at"]:

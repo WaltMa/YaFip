@@ -16,9 +16,9 @@ import pandas as pd
 
 from yafip.config import ConfigService
 from yafip.core.db import Database
+from yafip.data import calendar
 from yafip.data.base import (
     DataSource,
-    DataSourceError,
     FatalDataSourceError,
 )
 from yafip.data.market import MARKET_CN_A, MarketError, normalize_symbol, require_market
@@ -35,15 +35,16 @@ from yafip.data.whitelist import WhitelistError, WhitelistService
 
 MODES = {"full", "incremental", "range", "repair"}
 MAX_FAILED_DETAIL = 100
-# 开市日相邻间隔超过该自然日数视为可疑空洞（长假 + 余量）；
-# 更小空洞与休市不可区分，靠质量扫描 missing_days 兜底。
-MAX_CAL_GAP_DAYS = 31
 # symbol-centric 源（fetch_unit="symbol"）按标的分批取窗口数据：
 # 每批标的数——批间 checkpoint 保证取消响应，批大小控制单次内存峰值。
 SYMBOL_WINDOW_BATCH = 50
 # 连续同因失败断路器：白名单含源不覆盖标的且无水位时，逐日失败会扫完整窗
 # （CN_A 约 5600 次请求）才 FAILED；连续 N 天同一签名即提前终止。
 FAIL_FAST_CONSECUTIVE = 3
+# 分段提交阈值：fetcher 每累积这么多单元（约 500 交易日 × bars+adj）提交一段。
+# 单批 manifest 规模被封顶 → 逐单元重写 manifest 的总成本从 O(N²) 降为 O(N)，
+# 单次写事务时长也封顶在秒级；中断时已提交段已落库，重跑按 applied 跳过。
+CHUNK_COMMIT_UNITS = 1000
 
 
 class FetchParamError(ValueError):
@@ -152,7 +153,9 @@ class Fetcher:
                 message=None if density_ok else "日历疑似空洞，水位未推进，请检查交易日历后重跑",
             )
 
-        batch_id = ctx.task_id
+        chunk_no = 1
+        batch_id = f"{ctx.task_id}-c{chunk_no:02d}"  # 分段提交：每段独立 batch（见 CHUNK_COMMIT_UNITS）
+        committed = 0
         pending_units: list[tuple[Any, str]] = []
         done = failed = 0
         rows_daily = rows_adj = filtered = 0
@@ -160,13 +163,24 @@ class Fetcher:
         total_symbol_failed: dict[str, str] = {}  # symbol → 最近一次失败原因
         total = len(fetch_dates)
 
+        def _flush_if_full() -> None:
+            """累积单元达到阈值即提交一段，并轮换下一段的 batch_id。"""
+            nonlocal chunk_no, batch_id, committed
+            if len(pending_units) + len(reuse_commit) < CHUNK_COMMIT_UNITS:
+                return
+            committed += self._flush_chunk(ctx, market, pending_units, reuse_commit, chunk_no)
+            chunk_no += 1
+            batch_id = f"{ctx.task_id}-c{chunk_no:02d}"
+
         symbol_centric = getattr(self.source, "fetch_unit", "date") == "symbol"
         if symbol_centric:
             # symbol-centric 源（akshare/Sina）：按标的分批拉窗口数据一次，
             # 内存中按日切分后走与 date 源相同的写单元/校验路径。
             # 请求数从「窗口天数 × 标的数」降为「标的数」。
             any_window_rows = False
-            for offset in range(0, len(sorted(codes)), SYMBOL_WINDOW_BATCH):
+            # fetch_dates 为空（全部日期待复用提交）时不发窗口请求：复用提交不需要新数据
+            code_chunks = range(0, len(sorted(codes)), SYMBOL_WINDOW_BATCH) if fetch_dates else range(0)
+            for offset in code_chunks:
                 ctx.checkpoint()
                 chunk = sorted(codes)[offset : offset + SYMBOL_WINDOW_BATCH]
                 window_daily = self.source.get_daily_window(market, chunk, start, end)
@@ -210,6 +224,7 @@ class Fetcher:
                         if len(failed_units) < MAX_FAILED_DETAIL:
                             failed_units.append({"trade_date": trade_date, "error": error})
                         ctx.log("ERROR", f"{trade_date} 写入失败：{error}")
+                    _flush_if_full()
                     if (done + failed) % 20 == 0 or done + failed == total:
                         ctx.progress(
                             20 + 65 * (done + failed) / total,
@@ -271,6 +286,7 @@ class Fetcher:
                             "请检查白名单与数据源覆盖：缺元数据请先运行 meta.sync_all；"
                             "源不覆盖的标的请从白名单移除后重跑"
                         )
+                _flush_if_full()
 
                 if index % 20 == 0 or index == total - 1:
                     ctx.progress(
@@ -280,20 +296,10 @@ class Fetcher:
                     )
                     ctx.log("INFO", f"进度 {index + 1}/{total}：{trade_date}，完成 {done}，失败 {failed}")
 
-        # 整次提交（单事务）：新抓单元 + 复用 validated 单元（跨 batch，）
+        # 收尾提交：不足一段的剩余单元（新抓 + 复用 validated，跨 batch）
         all_units = pending_units + reuse_commit
         ctx.progress(90, "提交入库", f"{len(all_units)} 个单元")
-        ctx.checkpoint()
-        committed = 0
-        if all_units:
-            adj_type, _fallback = resolve_adj_policy(market)
-            currency, vol_unit, amount_unit = market_units(market)
-            committed = self.staging.commit_units(
-                DATASET_BARS, market, all_units,
-                source=self.source.name,
-                adj_policy=(adj_type, None),
-                currency=currency, vol_unit=vol_unit, amount_unit=amount_unit,
-            )
+        committed += self._flush_chunk(ctx, market, pending_units, reuse_commit, chunk_no)
 
         watermark_advanced = False
         density_ok = True
@@ -316,6 +322,37 @@ class Fetcher:
             committed, reused_days, failed_units, failed_symbols, watermark_advanced, started,
             message=None if density_ok else "日历疑似空洞，水位未推进，请检查交易日历后重跑",
         )
+
+    def _flush_chunk(
+        self,
+        ctx,
+        market: str,
+        pending_units: list[tuple[Any, str]],
+        reuse_commit: list[tuple[Any, str]],
+        chunk_no: int,
+    ) -> int:
+        """提交当前累积段（新抓单元 + 复用 validated 单元，跨 batch），并清空待提交列表。
+
+        分段提交把单批 manifest 规模封顶在 CHUNK_COMMIT_UNITS（总成本 O(N²)→O(N)），
+        同时把单次写事务时长封顶在秒级；每段 COMMIT 成功后才标 applied（I-18），
+        中断时已提交段已落库，重跑按 applied 跳过、未提交段按 validated 复用。
+        """
+        units = pending_units + reuse_commit
+        if not units:
+            return 0
+        ctx.checkpoint()
+        adj_type, _fallback = resolve_adj_policy(market)
+        currency, vol_unit, amount_unit = market_units(market)
+        count = self.staging.commit_units(
+            DATASET_BARS, market, units,
+            source=self.source.name,
+            adj_policy=(adj_type, None),
+            currency=currency, vol_unit=vol_unit, amount_unit=amount_unit,
+        )
+        ctx.log("INFO", f"分段提交入库：{count} 个单元（第 {chunk_no} 段）")
+        pending_units.clear()
+        reuse_commit.clear()
+        return count
 
     def _watermark_density_ok(self, ctx, market: str, start: str, end: str, dates: list[str]) -> bool:
         """清单密度 sanity：跨年窗口内交易日数不应低于 150/年。
@@ -433,6 +470,12 @@ class Fetcher:
 
         latest = self.repo.latest_open_date(market, end)
         if latest is None or start > latest:
+            # 空窗口留痕：区分「休市/周末无交易日」与「日历未覆盖该区间」，不要只留一句“完成”
+            ctx.log(
+                "INFO",
+                f"计划窗口 {start} ~ {end} 内无开市日，本次无可抓取交易日"
+                f"（最新已知开市日：{latest or '无'}）",
+            )
             return start, end, []
         return start, end, self.repo.open_dates(market, start, latest)
 
@@ -621,109 +664,20 @@ class Fetcher:
     # ======================================================================
     # 准备
     # ======================================================================
+    # 日历补齐的实现在 src/yafip/data/calendar.py（meta 同步复用同一套逻辑）；
+    # 以下方法保留为薄委托，口径以 docs/INVARIANTS.md I-22 / I-25 为准。
     def _calendar_missing_windows(self, market: str, start: str, end: str) -> list[tuple[str, str]]:
-        """请求窗口内日历的缺失区间（极大连续段）。
-
-        dense 源（trade_cal 返回全自然日）：按“某自然日无行”判缺，窗口首尾之外的
-        已有日历不参与判断；sparse 源（akshare 只返回开市日）：按相邻开市日间隔
-        > MAX_CAL_GAP_DAYS 判洞，周末/节假日属正常形态。
-        """
-        start_d = date.fromisoformat(start)
-        end_d = date.fromisoformat(end)
-        if getattr(self.source, "calendar_dense", False):
-            rows = self.db.query(
-                "SELECT cal_date FROM trade_calendar WHERE market=? AND cal_date BETWEEN ? AND ?",
-                (market, start, end),
-            )
-            covered = {str(r["cal_date"]) for r in rows}
-            windows: list[tuple[str, str]] = []
-            hole_start: date | None = None
-            cursor = start_d
-            while cursor <= end_d:
-                if cursor.isoformat() in covered:
-                    if hole_start is not None:
-                        windows.append((hole_start.isoformat(), (cursor - timedelta(days=1)).isoformat()))
-                        hole_start = None
-                elif hole_start is None:
-                    hole_start = cursor
-                cursor += timedelta(days=1)
-            if hole_start is not None:
-                windows.append((hole_start.isoformat(), end))
-            return windows
-
-        # sparse 源：表全空时整窗缺失；否则补窗口首尾未覆盖段 + 内部大空洞。
-        # 只看窗口内已存开市日会漏掉「日历最大日之后的新交易日」（尾部永远不再补拉）
-        # 和「日历最小日之前的历史」，所以首尾要按全局 MIN/MAX 判断。
-        bounds = self.db.query_one(
-            "SELECT MIN(cal_date) AS first_date, MAX(cal_date) AS last_date "
-            "FROM trade_calendar WHERE market=? AND is_open=1",
-            (market,),
-        )
-        if bounds is None or bounds["first_date"] is None:
-            return [(start, end)]
-        first_date = str(bounds["first_date"])
-        last_date = str(bounds["last_date"])
-
-        windows: list[tuple[str, str]] = []
-        if start < first_date:
-            head_end = min(date.fromisoformat(first_date) - timedelta(days=1), end_d)
-            if start_d <= head_end:
-                windows.append((start, head_end.isoformat()))
-        if last_date < end:
-            tail_start = max(date.fromisoformat(last_date) + timedelta(days=1), start_d)
-            if tail_start.isoformat() <= end:
-                windows.append((tail_start.isoformat(), end))
-
-        open_dates = self.repo.open_dates(market, start, end)
-        for left, right in zip(open_dates, open_dates[1:]):
-            l = date.fromisoformat(left)
-            r = date.fromisoformat(right)
-            if (r - l).days > MAX_CAL_GAP_DAYS:
-                windows.append(((l + timedelta(days=1)).isoformat(), (r - timedelta(days=1)).isoformat()))
-        return windows
-
-    def _ensure_calendar(self, ctx, market: str, start: str, end: str) -> None:
-        """统一按缺失区间补拉日历：已覆盖段永不重复请求，任何分支都无检测绕过。"""
-        windows = self._calendar_missing_windows(market, start, end)
-        if not windows:
-            return
-        for window_start, window_end in windows:
-            ctx.log("INFO", f"补齐交易日历：{market} {window_start} ~ {window_end}")
-            self._fetch_calendar(ctx, market, window_start, window_end)
+        """请求窗口内日历的缺失区间（极大连续段）。"""
+        return calendar.missing_windows(self.db, self.repo, self.source, market, start, end)
 
     @staticmethod
     def _calendar_chunks(start: str, end: str, years: int) -> list[tuple[str, str]]:
         """按自然年切窗，与 tushare.get_calendar 的分段口径一致。"""
-        cursor = date.fromisoformat(start)
-        last = date.fromisoformat(end)
-        chunks: list[tuple[str, str]] = []
-        while cursor <= last:
-            chunk_end = min(date(cursor.year + years - 1, 12, 31), last)
-            chunks.append((cursor.isoformat(), chunk_end.isoformat()))
-            cursor = chunk_end + timedelta(days=1)
-        return chunks
+        return calendar.chunks(start, end, years)
 
-    def _fetch_calendar(self, ctx, market: str, fetch_start: str, fetch_end: str) -> None:
-        ctx.log("INFO", f"更新交易日历：{market} {fetch_start} ~ {fetch_end}")
-        # tushare 的 trade_cal 单次最多 6000 行（约 10 年），且低积分账号可能 1 次/小时；
-        # 按段抓取并在每段成功后立即落库，后续段失败时已完成的段不会丢失，
-        # 下一次任务由 _calendar_missing_windows 算出剩余缺失段（饥饿修复）。
-        chunk_years = getattr(self.source, "calendar_chunk_years", None)
-        windows = (
-            self._calendar_chunks(fetch_start, fetch_end, chunk_years)
-            if chunk_years else [(fetch_start, fetch_end)]
-        )
-        for index, (window_start, window_end) in enumerate(windows, 1):
-            try:
-                df = self.source.get_calendar(market, window_start, window_end)
-            except FatalDataSourceError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                raise DataSourceError(f"交易日历获取失败：{exc}") from exc
-            rows = self.repo.upsert_calendar(market, df.to_dict("records"))
-            if len(windows) > 1:
-                ctx.log(
-                    "INFO",
-                    f"交易日历分段入库：{market} {window_start} ~ {window_end}，"
-                    f"{rows} 行（{index}/{len(windows)}）",
-                )
+    def _ensure_calendar(self, ctx, market: str, start: str, end: str) -> None:
+        """统一按缺失区间补拉日历：已覆盖段永不重复请求，任何分支都无检测绕过。"""
+        calendar.ensure(ctx, self.db, self.repo, self.source, market, start, end)
+
+    def _fetch_calendar(self, ctx, market: str, fetch_start: str, fetch_end: str) -> int:
+        return calendar.fetch(ctx, self.db, self.repo, self.source, market, fetch_start, fetch_end)

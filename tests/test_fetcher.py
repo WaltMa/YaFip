@@ -828,6 +828,185 @@ def test_calendar_outside_window_does_not_affect_detection(tmp_path):
     assert source.calendar_calls == [(MARKET, "2010-01-01", "2026-12-06")]
 
 
+def test_window_without_open_days_logs_reason(tmp_path):
+    """空窗口留痕：窗口内无开市日时日志说明原因（区分休市与日历未覆盖），不再只留一句“完成”。"""
+    db, config, repo, whitelist, fetcher = build(tmp_path)
+    ctx = FakeContext("t-weekend")
+    # 2025-01-04 / 01-05 为周末
+    result = fetcher.run(
+        ctx, {"market": MARKET, "mode": "range", "start": "2025-01-04", "end": "2025-01-05"},
+    )
+    assert result["dates_total"] == 0
+    assert any("内无开市日" in message for _level, message in ctx.logs)
+
+
+class _SilentHoleSource(DenseCalendarSource):
+    """dense 源，但对 start >= silent_from 的窗口返回空表且不抛异常。
+
+    模拟真实链路：tushare 客户端 `if res:` 对 HTTP ≥ 400 为假 → 直接返回空 DataFrame，
+    上层既不重试也看不到错误（服务端 5xx / 429 / api_url 路径错误 404 都是这个形态）。
+    """
+
+    def __init__(self, days: list[str], silent_from: str):
+        super().__init__(days)
+        self.silent_from = silent_from
+
+    def get_calendar(self, market, start, end):
+        self.calendar_calls.append((market, start, end))
+        if start >= self.silent_from:
+            return pd.DataFrame(columns=CALENDAR_COLUMNS)
+        return super().get_calendar(market, start, end)
+
+
+def test_dense_calendar_empty_response_fails_closed(tmp_path):
+    """I-25：dense 源对非未来窗口返回空必须判失败，不得静默留洞后继续。"""
+    db, config, repo, whitelist, fetcher = build(tmp_path)
+    all_days = _all_natural_days("2010-01-01", "2026-11-22")
+    head = [d for d in all_days if d <= "2019-12-31"]
+    tail = [d for d in all_days if d >= "2026-09-23"]
+    _seed_full_natural_days(db, MARKET, head + tail)
+    source = _SilentHoleSource(all_days, silent_from="2020-01-01")
+    fetcher.source = source
+
+    with pytest.raises(DataSourceError, match="仍缺失"):
+        fetcher._ensure_calendar(FakeContext("cal-silent"), MARKET, "2010-01-01", "2026-11-22")
+    # 洞原样保留（没有假装补齐），已覆盖段不受影响
+    assert repo.calendar_count(MARKET) == len(head) + len(tail)
+
+
+def test_dense_calendar_all_empty_fails_instead_of_fake_success(tmp_path):
+    """全新库 + 日历接口全程返回空：必须失败，而不是“0 行入库 + 任务成功”。"""
+    db, config, repo, whitelist, fetcher = build(tmp_path)
+    db.execute("DELETE FROM trade_calendar WHERE market=?", (MARKET,))
+    source = _SilentHoleSource(_all_natural_days("2010-01-01", "2026-11-22"), silent_from="0000-00-00")
+    source.calendar_chunk_years = 10
+    fetcher.source = source
+
+    with pytest.raises(DataSourceError, match="仍缺失"):
+        fetcher._ensure_calendar(FakeContext("cal-all-empty"), MARKET, "2010-01-01", "2026-11-22")
+    assert repo.calendar_count(MARKET) == 0
+    assert len(source.calendar_calls) == 1, "首段即失败，不应继续请求后续分段"
+
+
+def test_dense_calendar_soft_tail_empty_only_warns(tmp_path):
+    """纯尾部请求（窗口起点在已有日历之后，日常增量/元数据同步的常态）源未返回数据：
+    只告警不阻断——计划清单不会越过日历末端，下次任务会再补，不产生数据空洞。"""
+    db, config, repo, whitelist, fetcher = build(tmp_path)
+    db.execute("DELETE FROM trade_calendar WHERE market=?", (MARKET,))
+    covered = _all_natural_days("2026-10-01", "2026-11-20")
+    _seed_full_natural_days(db, MARKET, covered)
+    source = _SilentHoleSource(covered, silent_from="2026-11-21")
+    fetcher.source = source
+
+    ctx = FakeContext("cal-soft-tail")
+    fetcher._ensure_calendar(ctx, MARKET, "2026-10-01", "2026-11-22")
+    assert repo.calendar_count(MARKET) == len(covered)
+    assert any(level == "WARN" and "未返回数据" in message for level, message in ctx.logs)
+
+
+def test_dense_calendar_soft_tail_gap_before_later_data_fails(tmp_path):
+    """纯尾部请求分多段：前段为空、后段有数据 → 前段成了已覆盖日期之前的洞，必须失败。"""
+    db, config, repo, whitelist, fetcher = build(tmp_path)
+    all_days = _all_natural_days("2003-12-01", "2026-11-22")
+    _seed_full_natural_days(db, MARKET, [d for d in all_days if d <= "2010-12-31"])
+
+    class LateOnlySource(DenseCalendarSource):
+        calendar_chunk_years = 10
+
+        def get_calendar(self, market, start, end):
+            if start < "2021-01-01":
+                self.calendar_calls.append((market, start, end))
+                return pd.DataFrame(columns=CALENDAR_COLUMNS)
+            return super().get_calendar(market, start, end)
+
+    source = LateOnlySource(all_days)
+    fetcher.source = source
+    with pytest.raises(DataSourceError, match="2011-01-01 ~ 2020-12-31 仍缺失"):
+        fetcher._ensure_calendar(FakeContext("cal-soft-gap"), MARKET, "2011-01-01", "2026-11-22")
+    assert [call[1:] for call in source.calendar_calls] == [
+        ("2011-01-01", "2020-12-31"), ("2021-01-01", "2026-11-22"),
+    ]
+
+
+def test_dense_calendar_tolerates_future_and_prehistory(tmp_path):
+    """两类合法空结果不得误报：源尚未发布的未来日期、源日历起点之前的历史。"""
+    db, config, repo, whitelist, fetcher = build(tmp_path)
+    db.execute("DELETE FROM trade_calendar WHERE market=?", (MARKET,))
+    published = _all_natural_days("2026-10-01", "2026-11-22")
+    source = DenseCalendarSource(published)  # 窗口超出 published 的部分一律返回空
+    fetcher.source = source
+
+    # 纯未来窗口：不报错、不落库
+    fetcher._ensure_calendar(FakeContext("cal-future"), MARKET, "2030-01-01", "2030-12-31")
+    assert repo.calendar_count(MARKET) == 0
+
+    # 起点之前的历史：允许缺失，已发布段落库
+    fetcher._ensure_calendar(FakeContext("cal-prehistory"), MARKET, "2026-09-01", "2026-11-22")
+    assert repo.calendar_count(MARKET) == len(published)
+
+
+def test_incremental_fails_when_calendar_hole_cannot_be_filled(tmp_path):
+    """事故复现（I-25）：日历补拉静默返回空 → 修复前任务报“抓取完成”且水位越过洞，
+    洞内交易日永久不再被抓取；修复后任务失败、零入库、水位不动。"""
+    from datetime import date as _date, timedelta as _td
+
+    db, config, repo, whitelist, fetcher = build(tmp_path)
+    config.set_many({"data.start_date": "2025-01-01"})
+    cursor, last = _date.fromisoformat("2025-01-01"), _date.fromisoformat("2025-01-27")
+    natural_days: list[str] = []
+    while cursor <= last:
+        natural_days.append(cursor.isoformat())
+        cursor += _td(days=1)
+    open_days = [d for d in natural_days if _date.fromisoformat(d).weekday() < 5]
+    hole = [d for d in open_days if "2025-01-14" <= d <= "2025-01-17"]
+
+    class Source(_SilentHoleSource):
+        calendar_chunk_years = None
+
+        def __init__(self):
+            super().__init__(natural_days, silent_from="2025-01-14")
+
+        def get_calendar(self, market, start, end):
+            frame = super().get_calendar(market, start, end)
+            if not frame.empty:
+                frame["is_open"] = frame["cal_date"].map(lambda d: 1 if d in open_days else 0)
+            return frame
+
+        def get_daily(self, market, trade_date, symbols=None):
+            return pd.DataFrame(
+                [
+                    {"ts_code": code, "trade_date": trade_date, "open": 10.0, "high": 11.0, "low": 9.0,
+                     "close": 10.5, "pre_close": 10.0, "vol": 1000.0, "amount": 10500.0}
+                    for code in self.STOCKS
+                ],
+                columns=DAILY_COLUMNS,
+            )
+
+        def get_adj_factor(self, market, trade_date):
+            return pd.DataFrame(
+                [{"ts_code": code, "trade_date": trade_date, "adj_factor": 1.0} for code in self.STOCKS]
+            )
+
+    fetcher.source = Source()
+    # 洞之前 / 之后的日历已在库（模拟此前某次任务留下中间洞）
+    _seed_full_natural_days(
+        db, MARKET, [d for d in natural_days if not ("2025-01-14" <= d <= "2025-01-19")]
+    )
+    db.execute(
+        "UPDATE trade_calendar SET is_open=1 WHERE market=? AND cal_date IN (%s)"
+        % ",".join("?" for _ in open_days),
+        (MARKET, *open_days),
+    )
+
+    ctx = FakeContext("t-silent-hole")
+    with pytest.raises(DataSourceError, match="仍缺失"):
+        fetcher.run(ctx, {"market": MARKET, "mode": "incremental"})
+    assert repo.sync_state_watermark(MARKET) is None
+    assert repo.bar_count() == 0
+    assert any("2025-01-14" in message for _level, message in ctx.logs)
+    assert hole  # 洞内确实有交易日（否则用例无意义）
+
+
 # ===========================================================================
 # 水位推进前密度守卫（P0-3 双保险）
 # ===========================================================================
@@ -1134,3 +1313,64 @@ def test_zero_hit_circuit_breaker_aborts_early(tmp_path):
         fetcher.run(FakeContext("t-circuit"), {"market": MARKET, "mode": "incremental", "end": "2025-01-06"})
     # 3 天即断路，而不是打满 3 个日历请求后继续
     assert calls["n"] == 3
+
+
+# ======================================================================
+# 分批提交（CHUNK_COMMIT_UNITS）
+# ======================================================================
+def test_incremental_commits_in_chunks(tmp_path, monkeypatch):
+    """每 CHUNK_COMMIT_UNITS 个单元提交一段（段内 batch_id 独立）：
+    单批 manifest 规模被封顶（O(N²)→O(N)）、写事务秒级；水位只在全部成功后推进一次。"""
+    import yafip.data.fetcher as fetcher_mod
+
+    db, config, repo, whitelist, fetcher = build(tmp_path)
+    monkeypatch.setattr(fetcher_mod, "CHUNK_COMMIT_UNITS", 4)
+    ctx = FakeContext("chunked")
+    result = fetcher.run(ctx, {"market": MARKET, "mode": "incremental", "end": "2025-01-06"})
+
+    # 3 天 × 2 单元 = 6 单元 → 第 4 个单元触发段提交 + 收尾提交 = 2 段
+    rows = db.query("SELECT batch_id, status FROM staging_batch ORDER BY batch_id")
+    assert len(rows) == 2
+    assert {r["status"] for r in rows} == {"applied"}
+    assert len({r["batch_id"] for r in rows}) == 2, "每段独立 batch_id"
+    assert result["units_committed"] == 6
+    assert repo.bar_count() == 9
+    assert repo.adj_count() == 9
+    assert result["watermark_advanced"] is True
+    assert repo.sync_state_watermark(MARKET) == "2025-01-06"
+    assert any("分段提交入库" in message for _level, message in ctx.logs)
+
+
+def test_chunked_commit_survives_commit_failure_midway(tmp_path, monkeypatch):
+    """某段提交失败：已提交段 applied 落库、任务失败；未提交段保持 validated，
+    重跑复用提交（零重抓），数据完整。"""
+    import yafip.data.fetcher as fetcher_mod
+
+    from yafip.data.staging import StagingError
+
+    db, config, repo, whitelist, fetcher = build(tmp_path)
+    monkeypatch.setattr(fetcher_mod, "CHUNK_COMMIT_UNITS", 4)
+    real = fetcher.staging.commit_units
+    calls = {"n": 0}
+
+    def flaky(dataset, market, units, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return real(dataset, market, units, **kwargs)  # 第一段（2 天）成功
+        raise StagingError("模拟第二段提交失败")
+
+    monkeypatch.setattr(fetcher.staging, "commit_units", flaky)
+    with pytest.raises(StagingError):
+        fetcher.run(FakeContext("chunk-fail"), {"market": MARKET, "mode": "incremental", "end": "2025-01-06"})
+    assert repo.bar_count() == 6, "第一段（2 天 × 3 标的）已落库，不因后续段失败丢失"
+    assert repo.sync_state_watermark(MARKET) is None, "整次有失败，水位不推进"
+
+    # 重跑：前 2 天按 applied 复用跳过，未提交段（validated）直接复用提交，零重抓
+    monkeypatch.setattr(fetcher.staging, "commit_units", real)
+    result = fetcher.run(FakeContext("chunk-retry"), {"market": MARKET, "mode": "incremental", "end": "2025-01-06"})
+    assert result["dates_reused"] == 2
+    assert result["dates_done"] == 0
+    assert result["units_committed"] == 2  # 第 3 天的 validated 单元复用提交
+    assert repo.bar_count() == 9
+    assert repo.adj_count() == 9
+    assert repo.sync_state_watermark(MARKET) == "2025-01-06"

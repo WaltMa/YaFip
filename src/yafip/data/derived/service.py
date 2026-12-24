@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import threading
 from collections import Counter
 from typing import Any, Iterator
 
@@ -42,6 +43,29 @@ class DerivedService:
         self.audit = audit
         self.base_date = base_date  # 重建基准日覆盖（测试用）；None 表示市场本地日期
         self.definitions = DefinitionStore(db, audit)
+        # 全市场原始层指纹缓存：market → (签名, {symbol: 指纹})。
+        # 逐标的算指纹约 20–40ms/只，全市场一次扫描要数十秒；签名不变时直接复用。
+        self._fp_lock = threading.Lock()
+        self._fp_cache: dict[str, tuple[tuple, dict[str, str]]] = {}
+
+    # -- 指纹缓存 -----------------------------------------------------------
+    def _market_fingerprints(self, market: str, signature: tuple) -> dict[str, str]:
+        """全市场原始层指纹（带缓存）：签名不变直接复用上次扫描结果。
+
+        签名 = (bar 行数, 最大交易日, 最近成功日 K 任务完成时间, CONFIG_VERSION)。
+        生产环境写原始层必经 bars 任务提交，任务完成时间变化即签名变化；等行数的
+        原地修正同样由「任务完成时间变化、行数不变」覆盖。签名由调用方在本次请求
+        内算一次传入，避免缓存命中路径还要反复 COUNT 全表。
+        """
+        with self._fp_lock:
+            cached = self._fp_cache.get(market)
+            if cached is not None and cached[0] == signature:
+                return cached[1]
+        symbols = sorted({str(row["symbol"]) for row in self.repo.states(market)})
+        fingerprints = {symbol: self.repo.current_fingerprint(market, symbol) for symbol in symbols}
+        with self._fp_lock:
+            self._fp_cache[market] = (signature, fingerprints)
+        return fingerprints
 
     # -- 重建任务 -----------------------------------------------------------
     def rebuild(self, ctx, params: dict[str, Any]) -> dict:
@@ -134,11 +158,19 @@ class DerivedService:
 
     # -- 过期检测 -----------------------------------------------------------
     def stale(self, market: str, symbol: str) -> bool:
-        """派生数据是否落后于原始层：用当前指纹对比构建时记录的指纹。"""
+        """派生数据是否过期：原始层指纹变化，或构建口径（config_version）已升级。"""
         row = self.repo.get_state(market, symbol, "D")
         if row is None:
             raise DerivedNotBuiltError(f"{market} {symbol} 的派生数据尚未构建，请先执行「重建派生数据」")
-        return self.repo.current_fingerprint(market, symbol) != row["raw_fingerprint"]
+        return self._is_stale(row, self.repo.current_fingerprint(market, symbol))
+
+    @staticmethod
+    def _is_stale(row: dict, current_fingerprint: str) -> bool:
+        """单个 (标的, 周期) 的过期判定：指纹不一致或口径版本不一致。"""
+        return (
+            current_fingerprint != row["raw_fingerprint"]
+            or str(row["config_version"] or "") != state.CONFIG_VERSION
+        )
 
     # -- K 线查询 -----------------------------------------------------------
     def kline(
@@ -162,7 +194,11 @@ class DerivedService:
         if market != MARKET_CN_A and adj_mode != "raw":
             raise DerivedParamError(f"{market} 没有复权因子，只支持 adj_mode=raw")
         if instances:
-            indicators.instance_columns(instances)  # 参数错误先于「是否已构建」返回
+            # 结构错误（元素不是对象）先于「是否已构建」返回；单实例语义错误由
+            # compute_each 隔离进 indicator_errors，不再让坏实例拖垮整张图
+            for instance in instances:
+                if not isinstance(instance, dict):
+                    raise DerivedParamError("指标实例必须是对象")
         built = self.repo.get_state(market, symbol, "D")
         if built is None:
             raise DerivedNotBuiltError(f"{market} {symbol} 的派生数据尚未构建，请先执行「重建派生数据」")
@@ -176,6 +212,7 @@ class DerivedService:
         offset = sum(1 for row in rows if start and row["bar_date"] < start) if warmup else 0
         items = all_items[offset:]
         series: dict[str, Any] = {}
+        indicator_errors: list[dict[str, Any]] = []
         if instances:
             exprs = self.definitions.custom_exprs(
                 {str(item.get("def_id")) for item in instances if item.get("def_id")}
@@ -183,7 +220,8 @@ class DerivedService:
             frame = pd.DataFrame(
                 [{name: item[name] for name in columns} for item in all_items], columns=columns
             )
-            series = self._slice_series(indicators.compute(instances, frame, exprs=exprs), offset, len(items))
+            series, indicator_errors = indicators.compute_each(instances, frame, exprs=exprs)
+            series = self._slice_series(series, offset, len(items))
         return {
             "market": market,
             "symbol": symbol,
@@ -191,10 +229,11 @@ class DerivedService:
             "adj_mode": adj_mode,
             "data_version": built["data_version"],
             "built_at": built["last_built_at"],
-            "stale": with_stale and self.repo.current_fingerprint(market, symbol) != built["raw_fingerprint"],
+            "stale": with_stale and self._is_stale(built, self.repo.current_fingerprint(market, symbol)),
             "indicator_start": indicators.INDICATOR_START,
             "items": items,
             "indicator_series": series,
+            "indicator_errors": indicator_errors,
         }
 
     @staticmethod
@@ -240,11 +279,17 @@ class DerivedService:
         totals = self.repo.state_totals(market)
         raw = self.repo.raw_totals(market)
         daily = totals.get("D")
+        # 口径过期：构建时的 config_version 与当前代码不一致（指纹组成或公式升级）。
+        # 此时新旧指纹不可比，无需逐标的扫描即可判定过期，避免全市场指纹计算。
+        stale_by_config = any(int(item["config_stale"]) > 0 for item in totals.values())
         stale_symbols: set[str] = set()
         unbuilt = 0
-        if daily:
+        if stale_by_config:
+            rows = [row for row in self.repo.states(market) if row["period"] == "D"]
+            unbuilt = len(set(self.repo.symbols_with_bars(market)) - {str(row["symbol"]) for row in rows})
+        elif daily:
             # 快速路径：行数与最大日期同构建时一致，且构建之后没有成功的日 K 任务。
-            # 不满足时逐标的对比指纹（能识别等行数的覆盖修正）。
+            # 不满足时逐标的对比指纹（能识别等行数的覆盖修正），扫描结果按签名缓存。
             latest_task = self.repo.latest_bars_task_finished(market)
             fresh = (
                 daily["rows"] == raw["rows"]
@@ -254,19 +299,26 @@ class DerivedService:
             )
             if not fresh:
                 rows = [row for row in self.repo.states(market) if row["period"] == "D"]
+                fingerprints = self._market_fingerprints(
+                    market, (raw["rows"], raw["max_date"], latest_task, state.CONFIG_VERSION)
+                )
                 stale_symbols = {
                     str(row["symbol"])
                     for row in rows
-                    if self.repo.current_fingerprint(market, str(row["symbol"])) != row["raw_fingerprint"]
+                    if fingerprints.get(str(row["symbol"])) != row["raw_fingerprint"]
                 }
                 unbuilt = len(set(self.repo.symbols_with_bars(market)) - {str(row["symbol"]) for row in rows})
         periods = {}
         for period in PERIODS:
             item = totals.get(period)
+            if stale_by_config:
+                stale_count = int(item["config_stale"]) if item else 0
+            else:
+                stale_count = len(stale_symbols) if item else 0
             periods[period] = {
                 "symbols": item["symbols"] if item else 0,
                 "rows": item["rows"] if item else 0,
-                "stale": len(stale_symbols) if item else 0,
+                "stale": stale_count,
                 "unbuilt": unbuilt,
                 "last_built_at": item["last_built_at"] if item else "",
                 "built_through": item["built_through"] if item else "",
@@ -277,7 +329,7 @@ class DerivedService:
             "raw_rows": raw["rows"],
             "raw_max_date": raw["max_date"],
             "built": bool(daily),
-            "stale": bool(stale_symbols),
+            "stale": stale_by_config or bool(stale_symbols),
             "unbuilt": unbuilt,
             "periods": periods,
         }
@@ -298,7 +350,7 @@ class DerivedService:
                 key: row[key]
                 for key in ("market", "symbol", "period", "built_through", "row_count", "status", "last_built_at", "data_version", "error")
             }
-            item["stale"] = fingerprints[symbol] != row["raw_fingerprint"]
+            item["stale"] = self._is_stale(row, fingerprints[symbol])
             items.append(item)
         return items, len(rows)
 
@@ -335,6 +387,7 @@ class DerivedService:
         if total > max_rows:
             raise DerivedParamError(f"导出行数 {total} 超过上限 {max_rows}，请缩小标的范围或时间区间")
         columns = indicators.instance_columns(instances)
+        indicators.validate_semantics(instances)  # MACD fast<slow 等参数间约束，流式开始前拦截
         # 自定义定义必须在开始流式响应前解析完：否则 StreamingResponse 已发出
         # 200 和表头后才抛错，客户端只能拿到截断的 CSV。
         custom_ids: set[str] = set()
@@ -369,6 +422,9 @@ class DerivedService:
             payload = self.kline(
                 market, symbol, period, adj_mode, plan["start"], plan["end"], plan["instances"], with_stale=False
             )
+            if payload["indicator_errors"]:
+                # 防御：export_plan 已严格预检，正常不会走到；一旦发生宁可不输出脏 CSV
+                raise DerivedParamError(f"{symbol} 的指标在导出时计算失败，请检查指标参数")
             series = payload["indicator_series"]
             anchor = self.repo.get_state(market, symbol, "D")["anchor_factor"]
             for index, item in enumerate(payload["items"]):

@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import pandas as pd
+import pytest
+
 from conftest import FakeContext, FakeSource, make_db, seed_calendar
 
 from yafip.config import ConfigService
 from yafip.core.audit import AuditService
+from yafip.data.base import CALENDAR_COLUMNS, DataSourceError, MV_COLUMNS
 from yafip.data.market import MARKET_CN_A, MARKET_HK, MARKET_US
 from yafip.data.repository import Repository
 from yafip.data.staging import StagingStore
@@ -124,3 +128,100 @@ def test_whitelist_handler_delegates(tmp_path):
     )
     assert result["hit_count"] == 2  # 600519 / 000001
     assert repo.member_count(MARKET) == 2
+
+
+# ======================================================================
+# I-25：meta 的市值口径日与空结果防线
+# ======================================================================
+
+class _MarketCapSource(FakeSource):
+    """日历/市值按给定开市日给出，用于验证 meta 的市值口径日（as_of）。"""
+
+    OPEN = ["2025-01-02", "2025-01-03", "2025-01-06", "2025-01-07", "2025-01-08", "2025-01-09"]
+
+    def get_calendar(self, market, start, end):
+        return pd.DataFrame(
+            [
+                {"exchange": "SSE", "cal_date": day, "is_open": 1, "pretrade_date": None}
+                for day in self.OPEN
+                if start <= day <= end
+            ],
+            columns=CALENDAR_COLUMNS,
+        )
+
+    def get_daily_basic(self, market, trade_date):
+        return pd.DataFrame(
+            [{"ts_code": code, "trade_date": trade_date, "total_mv": 800000.0} for code in self.STOCKS],
+            columns=MV_COLUMNS,
+        )
+
+
+def _make_meta_handlers(tmp_path, source):
+    db = make_db(tmp_path)
+    config = ConfigService(db)
+    repo = Repository(db)
+    audit = AuditService(db)
+    whitelist = WhitelistService(db, repo, config, audit)
+    # 库里日历只到 01-06：模拟“上一次日K任务补日历”之后又过了几个交易日
+    seed_calendar(db, MARKET, ["2025-01-02", "2025-01-03", "2025-01-06"])
+    staging = StagingStore(tmp_path, db, repo)
+    handlers = build_task_handlers(
+        config=config, repo=repo, source=source, staging=staging,
+        fetcher=None, whitelist=whitelist,
+    )
+    return db, repo, handlers
+
+
+def test_meta_sync_fails_when_market_cap_empty(tmp_path):
+    """有市值源（CN_A）返回空必须失败：修复前以 0 行市值报“元数据同步完成”，
+    白名单继续用旧的 instrument_metric，缺失被静默固化。"""
+    class NoCapSource(FakeSource):
+        def get_daily_basic(self, market, trade_date):
+            return pd.DataFrame(columns=MV_COLUMNS)  # 接口正常但当日数据未发布
+
+    db, repo, handlers = _make_meta_handlers(tmp_path, NoCapSource())
+    with pytest.raises(DataSourceError, match="市值指标为空"):
+        handlers["tasks.meta_sync_all"](FakeContext("meta-nocap"), {"market": MARKET})
+    assert repo.instrument_count(MARKET) == 0
+    assert db.scalar("SELECT COUNT(*) FROM instrument_metric") == 0
+
+
+def test_meta_sync_as_of_is_last_closed_trade_day(tmp_path, monkeypatch):
+    """市值口径日 = 市场本地最近已收盘交易日（与增量窗口同口径），且先补齐日历尾部。
+
+    修复前 as_of 直接取“今天及以前的最新开市日”：盘中取到未发布的今天 → 市值 0 行；
+    且日历只在为空时才拉，按「元数据 → 白名单 → 日K」顺序运行时 as_of 永远落后一天。
+    """
+    db, repo, handlers = _make_meta_handlers(tmp_path, _MarketCapSource())
+    clock = {"closed": False}
+    monkeypatch.setattr("yafip.data.tasks.meta.market_local_date", lambda market: "2025-01-09")
+    monkeypatch.setattr("yafip.data.tasks.meta.market_closed", lambda market: clock["closed"])
+
+    # 盘中（01-09 是开市日但未收盘）：截止到昨日 01-08；01-07/01-08 靠本次补日历尾部才可知
+    result = handlers["tasks.meta_sync_all"](FakeContext("meta-intraday"), {"market": MARKET})
+    assert result["as_of_date"] == "2025-01-08"
+    assert result["metric_rows"] == 3
+    assert {row["as_of_date"] for row in db.query("SELECT DISTINCT as_of_date FROM instrument_metric")} == {"2025-01-08"}
+
+    # 已收盘：取今天 01-09
+    clock["closed"] = True
+    result = handlers["tasks.meta_sync_all"](FakeContext("meta-closed"), {"market": MARKET})
+    assert result["as_of_date"] == "2025-01-09"
+    assert {row["as_of_date"] for row in db.query("SELECT DISTINCT as_of_date FROM instrument_metric")} == {"2025-01-09"}
+
+
+def test_meta_sync_fills_exchange_and_currency(tmp_path):
+    """instrument.exchange / currency 不得为空：tushare stock_basic 不带这两列，
+    修复前 A 股全库 NULL，与数据字典「币种与行情表 market_units 一致」不符。"""
+    class ThreeExchanges(FakeSource):
+        STOCKS = ["600519.SH", "000001.SZ", "920001.BJ"]
+
+    db, repo, handlers = _make_meta_handlers(tmp_path, ThreeExchanges())
+    result = handlers["tasks.meta_sync_all"](FakeContext("meta-exch"), {"market": MARKET})
+    assert result["instrument_rows"] == 3
+    rows = {row["symbol"]: (row["exchange"], row["currency"]) for row in repo.instruments(market=MARKET)[0]}
+    assert rows == {
+        "600519.SH": ("SSE", "CNY"),
+        "000001.SZ": ("SZSE", "CNY"),
+        "920001.BJ": ("BSE", "CNY"),
+    }

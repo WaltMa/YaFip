@@ -30,7 +30,7 @@ src/yafip/
   api/                 # 路由层：routes_{dataquery,datasource,executors,fetch,overview,system,task,whitelist,derived} + deps/responses
   core/                # db.py(线程本地连接+tx) schema.sql(19表权威DDL,user_version=11) task_center.py(状态机+限流+成功回调) audit.py sse.py lifecycle.py cancel_token.py
   data/
-    market.py          # 市场常量/符号规范化/infer_asset_type
+    market.py          # 市场常量/符号规范化/infer_asset_type/infer_exchange
     base.py            # DataSource 抽象 + 源侧列契约（ts_code…）
     repository.py      # 读写（含查询时复权 CTE）；行情写只经 staging
     staging.py         # created→validated→applied 状态机 + 校验器 + 单事务提交 + 复用/保留 + 原子manifest/成功后清理
@@ -40,8 +40,9 @@ src/yafip/
     derived/           # 派生层：adjuster/aggregate(前复权与D/W/M/Q/Y) · indicators/dsl(富途口径指标与受限DSL) · state(指纹/版本) · repository(只读快照+单事务写入) · service(重建编排/取数/导出) · params · definitions
     tasks/             # handler：meta_sync_all/symbols、whitelist_update、bars_incremental/range（handlers.py 装配，按 source 绑定 Fetcher）；derived.py 为 derived.rebuild handler
       policy.py        # 复权策略、市场单位、市场本地收盘判定
-      meta.py          # 元数据同步 handler（validated 单元复用）
+      meta.py          # 元数据同步 handler（validated 单元复用；as_of=最近已收盘交易日，市值空即失败 I-25）
     fetcher.py         # 水位增量/区间抓取编排（复用三分支）
+    calendar.py        # 交易日历补齐：缺失窗口判定/分段抓取/dense 留洞即失败（I-22/I-25；fetcher 与 meta 共用）
     whitelist.py       # 只进不出 + 读表规则
     quality.py         # 质量扫描（market 维度）
     tushare_source.py  # A股源（仅 CN_A；限频/退避）
@@ -63,7 +64,7 @@ data/                  # 运行时 DB/日志/staging（gitignore 根级锚定 /d
 - 任务模型：`task_type × executor`；executor 在 `src/yafip/data/executors.py` 注册（**一个 executor 只绑 1 个 task_type**）；handler 名 = `tasks.*`（tushare）/ `tasks_ak.*`（akshare），在 `src/yafip/data/tasks/handlers.py` 装配；提交经 `DataService.submit`（校验不符 400，不进队列）。**辅助任务例外**：`quality.scan` / `derived.rebuild` 不经注册中心，由 `DataService.create_*` 直连 `TaskCenter.submit`，handler 名为 `data.*`（避免出现在「任务提交」表单），仍为 `source="manual"` 人工触发（I-09）。
 - 增量水位 `sync_state(market, dataset, scope='WHITELIST')`：整次成功才推进；`bars.range` 任务及 fetcher 内部 `full/repair` mode 永不推进（`full/repair` 当前未暴露为 task_type）；水位与白名单内容解耦。
 - 复用/保留语义见 `docs/INVARIANTS.md` I-01~I-04（VALIDATED 状态必须被使用、复用按 task_type/executor/symbols 隔离、incremental 保留到水位覆盖）。
-- 交易日历缺窗补拉与水位密度守卫：见 `docs/INVARIANTS.md` I-22。
+- 交易日历缺窗补拉与水位密度守卫：见 `docs/INVARIANTS.md` I-22；日历/市值静默空结果防线见 I-25。
 - CN_A 手工新增白名单门禁：见 `docs/INVARIANTS.md` I-23（`infer_asset_type` 只做 `instrument.asset_type` 标注，不作门禁依据）。
 - 错误：业务异常带 `code` + `http_status`，挂到 `src/yafip/api/responses.py` 的 `install_error_handlers`（错误码见 ARCHITECTURE §错误码）。
 - 配置：新键进 `src/yafip/config.py` 的 `DEFAULTS` + `VALIDATORS`；`datasource.*` 只经「数据源配置」页读写（/api/config 过滤、拒绝 set_many）。
