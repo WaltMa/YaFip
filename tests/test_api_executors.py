@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import re
+from pathlib import Path
 from types import SimpleNamespace
 
 from fastapi import FastAPI
@@ -14,8 +16,10 @@ from yafip.config import ConfigService
 from yafip.core.audit import AuditService
 from yafip.core.sse import SSEBroker
 from yafip.core.task_center import TaskCenter
-from yafip.data.executors import build_default_registry
+from yafip.data.executors import TASK_TYPE_LABELS, TASK_TYPES, build_default_registry
 from yafip.data.service import DataService
+
+_ROOT = Path(__file__).resolve().parents[1]
 
 
 def make_client(tmp_path):
@@ -58,6 +62,26 @@ def test_list_executors_for_cn_a(tmp_path):
         assert item["task_type_label"]
     range_item = next(i for i in payload["items"] if i["task_type"] == "bars.range")
     assert set(range_item["params_schema"]) == {"start", "end", "symbols"}
+
+
+def test_task_type_labels_cover_registry_and_auxiliary_tasks():
+    """中文名表是任务类型展示的唯一来源：注册中心的 5 类与两个辅助任务都必须有中文名。"""
+    assert set(TASK_TYPE_LABELS) == set(TASK_TYPES) | {"quality.scan", "derived.rebuild"}
+    assert all(re.search(r"[\u4e00-\u9fff]", label) for label in TASK_TYPE_LABELS.values())
+
+
+def test_task_page_filter_options_match_backend_labels():
+    """任务列表页「任务类型」筛选的 value/label 必须与后端中文名表逐项一致。
+
+    此前后端与任务列表页各写一份中文名，漂移过两个名称（指定标的元数据 / 日K区间同步），
+    与「任务提交」下拉显示的不一致。
+    """
+    source = (_ROOT / "web" / "pages" / "tasks.js").read_text(encoding="utf-8")
+    block = source.split("const TASK_TYPE_OPTIONS = [", 1)[1].split("];", 1)[0]
+    options = dict(
+        re.findall(r'\{\s*value:\s*"([^"]+)",\s*label:\s*"([^"]+)"\s*\}', block)
+    )
+    assert options == TASK_TYPE_LABELS
 
 
 def test_list_executors_hk_returns_akshare(tmp_path):

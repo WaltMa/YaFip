@@ -7,6 +7,7 @@ from fastapi.responses import StreamingResponse
 
 from yafip.api.deps import get_ctx
 from yafip.api.responses import ApiError, ok, page
+from yafip.data.executors import TASK_TYPE_LABELS
 
 router = APIRouter(prefix="/api/tasks", tags=["task"])
 
@@ -26,7 +27,17 @@ def _decode(record: dict) -> dict:
                 item[field] = json.loads(value)
             except json.JSONDecodeError:
                 pass
+    # 展示用中文名：与「任务提交」下拉同一张表（TASK_TYPE_LABELS）；未知/已下线类型回退为代码
+    item["task_type_label"] = TASK_TYPE_LABELS.get(item.get("task_type"), item.get("task_type"))
     return item
+
+
+def _keyword_task_types(keyword: str | None) -> list[str]:
+    """关键词命中中文名的任务类型（如「区间」→ bars.range）：列表显示的是中文名，搜索也要能按中文名命中。"""
+    text = (keyword or "").strip()
+    if not text:
+        return []
+    return [task_type for task_type, label in TASK_TYPE_LABELS.items() if text in label]
 
 
 # 注意：/stream 必须声明在 /{task_id} 之前
@@ -83,6 +94,7 @@ def list_tasks(
         executor=executor,
         market=market,
         keyword=keyword,
+        keyword_task_types=_keyword_task_types(keyword),
         start=start,
         end=end,
         page=page_number,

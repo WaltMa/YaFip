@@ -118,7 +118,9 @@
 
     const columns = [
       { title: "ID", dataIndex: "id", width: 100, render: (v) => html`<span className="mono">${Y.fmt.shortId(v)}</span>` },
-      { title: "任务类型", dataIndex: "task_type", width: 170, render: (v) => v || "-" },
+      // 类型显示中文名（后端行自带 task_type_label，与「任务提交」下拉同源）；悬停显示类型代码，未知类型回退为代码
+      { title: "任务类型", dataIndex: "task_type", width: 170,
+        render: (v, r) => html`<span title=${v}>${(r && r.task_type_label) || v || "-"}<//>` },
       { title: "执行器", dataIndex: "executor", width: 200, render: (v) => v || "-" },
       { title: "市场", dataIndex: "market", width: 70, render: (v) => v || "-" },
       { title: "来源", dataIndex: "source", width: 80, render: (v) => html`<${Y.SourceTag} source=${v} />` },
@@ -154,12 +156,13 @@
       },
     ];
 
+    // 类型筛选选项：value / label 必须与后端 TASK_TYPE_LABELS 逐项一致（名称同「任务提交」页，test_api_executors 守卫）
     const TASK_TYPE_OPTIONS = [
       { value: "meta.sync_all", label: "元数据全量同步" },
-      { value: "meta.sync_symbols", label: "指定标的元数据" },
+      { value: "meta.sync_symbols", label: "指定标的元数据同步" },
       { value: "whitelist.update", label: "白名单更新" },
       { value: "bars.incremental", label: "日K增量同步" },
-      { value: "bars.range", label: "日K区间同步" },
+      { value: "bars.range", label: "日K指定区间同步" },
       { value: "quality.scan", label: "质量扫描" },
       { value: "derived.rebuild", label: "派生数据重建" },
     ];

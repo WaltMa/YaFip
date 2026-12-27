@@ -39,13 +39,17 @@ TASK_TYPES: tuple[str, ...] = (
     "bars.range",
 )
 
-# 任务类型中文名（表单 / 展示用）
+# 任务类型中文名（表单 / 展示用的唯一来源）：「任务提交」下拉、执行器标题，以及任务列表 / 详情 /
+# 概览最近任务行上的 task_type_label 都取自这里。含不经注册中心的辅助任务（ARCHITECTURE §3.1）；
+# 新增任务类型必须在此登记，任务列表页的类型筛选选项须与本表逐项一致（test_api_executors 守卫）。
 TASK_TYPE_LABELS: dict[str, str] = {
     "meta.sync_all": "元数据全量同步",
     "meta.sync_symbols": "指定标的元数据同步",
     "whitelist.update": "白名单更新",
     "bars.incremental": "日K增量同步",
     "bars.range": "日K指定区间同步",
+    "quality.scan": "质量扫描",
+    "derived.rebuild": "派生数据重建",
 }
 
 

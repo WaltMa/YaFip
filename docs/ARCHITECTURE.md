@@ -101,6 +101,8 @@ POST /api/tasks {task_type, executor, market, params}
 
 `quality.scan` 与 `derived.rebuild` 是人工触发的辅助任务，经 `DataService.create_quality_scan` / `create_derived_rebuild` 直连 `TaskCenter.submit`，**不注册到 ExecutorRegistry**（不出现在「任务提交」表单）；handler 名分别为 `data.quality` / `data.derived_rebuild`，属 `data.*` 命名例外（常规 handler 为 `tasks.*` / `tasks_ak.*`），在 `register_handlers` 中注册。
 
+任务类型中文名的唯一来源是 `src/yafip/data/executors.py` 的 `TASK_TYPE_LABELS`（5 类主任务 + 上述 2 个辅助任务，辅助任务只登记中文名、不进 `TASK_TYPES`）：「任务提交」下拉与执行器标题、任务列表 / 详情 / 概览最近任务行上的 `task_type_label` 字段都取自它（未知/已下线类型回退为代码）；任务列表页的类型筛选选项须与该表逐项一致（`test_api_executors` 守卫），列表关键词搜索同时按中文名命中。
+
 `derived.rebuild`（实现见 `src/yafip/data/derived/` 与 `src/yafip/data/tasks/derived.py`，测试见 `test_derived_rebuild`）：一期只有 `mode=full`，支持 `scope=all|market` 与可选 `symbols`（指定标的同样全量重算）。写入边界、单写队列、事务与同快照语义见 I-24（唯一规范源）；进度 5% 校验 → 5%→85% 逐标的计算 → 90% 写入 → 100% 完成；目标范围无原始行情、或 CN_A 标的有行情但全历史无有效因子时任务 FAILED 并给中文原因。不引入调度器（I-09）。
 
 ## 4. 执行器注册表扩展点（src/yafip/data/executors.py）

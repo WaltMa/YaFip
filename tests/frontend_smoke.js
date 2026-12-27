@@ -156,7 +156,8 @@ const FIXTURES = [
     tasks: { PENDING: 1, RUNNING: 0, STOPPING: 0, SUCCESS: 100, FAILED: 5, KILLED: 1 },
     datasource: { name: "tushare", has_token: true, enabled: true, last_test_at: null, last_test_ok: null, last_test_msg: "" },
     recent_tasks: [
-      { id: "abc1234567890abcdef", task_type: "bars.incremental", executor: "tushare.bars.incremental",
+      { id: "abc1234567890abcdef", task_type: "bars.incremental", task_type_label: "日K增量同步",
+        executor: "tushare.bars.incremental",
         source: "manual", status: "SUCCESS", progress: 100, stage: "完成", created_at: "2026-11-20T09:00:00" },
     ],
   }],
@@ -234,7 +235,8 @@ const FIXTURES = [
       sub_json: [{ id: "sub", kind: "MACD" }], is_default: true },
   ] }],
   ["/tasks/", {
-    id: "abc1234567890abcdef", task_type: "bars.incremental", executor: "tushare.bars.incremental",
+    id: "abc1234567890abcdef", task_type: "bars.incremental", task_type_label: "日K增量同步",
+    executor: "tushare.bars.incremental",
     market: "CN_A", source: "manual", status: "SUCCESS", progress: 100, stage: "完成",
     lock_key: "bars.incremental:CN_A", retry_of: null, created_at: "2026-11-20T09:00:00",
     started_at: "2026-11-20T09:00:01", finished_at: "2026-11-20T09:00:10",
@@ -351,6 +353,64 @@ if (table) {
 } else {
   fail("overview 未渲染最近任务表");
 }
+
+// F3 任务类型显示中文名（与「任务提交」下拉同源）：任务列表 / 概览最近任务的「任务类型」列读后端
+// task_type_label，悬停提示保留类型代码，未知类型回退显示代码。列的 render 在桩环境不会自动执行，直接调用。
+const typeTables = rendered.filter(function (r) {
+  return r.name === "antd.Table" && (r.props.columns || []).some(function (c) { return c.dataIndex === "task_type"; });
+});
+if (typeTables.length !== 2) fail("任务列表与概览最近任务各应有一列「任务类型」，实际 " + typeTables.length);
+typeTables.forEach(function (table, index) {
+  const column = table.props.columns.find(function (c) { return c.dataIndex === "task_type"; });
+  if (typeof column.render !== "function") {
+    fail("「任务类型」列应渲染中文名，而不是直接输出 task_type 代码（表 " + index + "）");
+    return;
+  }
+  const cell = column.render("bars.range", { task_type: "bars.range", task_type_label: "日K指定区间同步" });
+  const text = cell && Array.isArray(cell.children) ? cell.children[0] : cell;
+  const tip = cell && cell.props ? cell.props.title : undefined;
+  if (text !== "日K指定区间同步" || tip !== "bars.range") {
+    fail("「任务类型」列应显示后端中文名并以类型代码作悬停提示（表 " + index + "），实际：" + text);
+  }
+  const legacy = column.render("legacy.type", { task_type: "legacy.type" });
+  const legacyText = legacy && Array.isArray(legacy.children) ? legacy.children[0] : legacy;
+  if (legacyText !== "legacy.type") fail("未知任务类型应回退显示类型代码（表 " + index + "）");
+});
+// 任务列表的类型筛选：7 个类型全部是中文选项（名称与后端中文名表逐项一致由 test_api_executors 守卫）
+const typeFilter = rendered.find(function (r) {
+  return r.name === "antd.Select" && r.props.placeholder === "任务类型";
+});
+const filterOptions = (typeFilter && typeFilter.props.options) || [];
+if (filterOptions.length !== 7 || filterOptions.some(function (o) { return !/[^\x00-\x7f]/.test(o.label); })) {
+  fail("任务列表「任务类型」筛选应为 7 个中文选项，实际 " + JSON.stringify(filterOptions));
+}
+
+// F7 task_detail：副标题与「任务类型」项显示中文名，类型代码保留在旁
+function findElements(node, predicate, found) {
+  const out = found || [];
+  if (Array.isArray(node)) {
+    node.forEach(function (child) { findElements(child, predicate, out); });
+  } else if (node && typeof node === "object") {
+    if (predicate(node)) out.push(node);
+    (node.children || []).forEach(function (child) { findElements(child, predicate, out); });
+  }
+  return out;
+}
+(function () {
+  const mark = rendered.length;
+  const tree = Y.pages.task_detail({ params: { id: "abc1234567890abcdef" } });
+  const header = findElements(tree, function (n) { return n.type === Y.PageHeader; })[0];
+  if (!header || String(header.props.subtitle).indexOf("日K增量同步 · ") !== 0) {
+    fail("任务详情副标题应以任务类型中文名开头，实际：" + (header && header.props.subtitle));
+  }
+  const item = rendered.slice(mark).find(function (r) {
+    return r.name === "antd.Descriptions.Item" && r.props.label === "任务类型";
+  });
+  const code = item && item.children[1];
+  if (!item || childrenText(item) !== "日K增量同步" || !code || code.children[0] !== "bars.incremental") {
+    fail("任务详情「任务类型」项应显示中文名并保留类型代码，实际：" + JSON.stringify(item && item.children));
+  }
+})();
 
 // F7 task_detail：复用卡片（dates_reused），不是 dates_skipped
 if (statValue("复用") !== 2) fail("task_detail 应展示 dates_reused=2 的「复用」卡片");
@@ -533,6 +593,9 @@ if (whitelistSrc.indexOf("disabled=${market !== \"CN_A\"}") < 0) fail("whitelist
 
 const fetchSrc = readPage("fetch");
 if (fetchSrc.indexOf("props.onChange") < 0) fail("fetch.js FieldControl 应透传 value/onChange");
+if (fetchSrc.indexOf("${currentExecutor.task_type_label || currentExecutor.task_type}") < 0) {
+  fail("fetch.js 提交成功弹窗应显示任务类型中文名（与下拉一致），而不是类型代码");
+}
 
 // Task 10：页面接入与任务筛选
 const indexSrc = fs.readFileSync(path.join(ROOT, "web/index.html"), "utf8");

@@ -176,7 +176,7 @@
           title: "任务已提交",
           content: html`<div>
             <p>任务 ID：<span className="mono">${data.task_id}</span></p>
-            <p style=${{ color: "#6b7280" }}>类型 ${currentExecutor.task_type} · 执行器 ${currentExecutor.name} · 市场 ${market}。可在任务中心查看实时进度与日志；白名单为空时日 K 任务会直接报错。</p>
+            <p style=${{ color: "#6b7280" }}>类型 ${currentExecutor.task_type_label || currentExecutor.task_type} · 执行器 ${currentExecutor.name} · 市场 ${market}。可在任务中心查看实时进度与日志；白名单为空时日 K 任务会直接报错。</p>
           </div>`,
           okText: "查看任务",
           onOk: function () {

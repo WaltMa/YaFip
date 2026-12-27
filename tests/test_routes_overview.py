@@ -75,6 +75,34 @@ def test_overview_aggregates_repo_tasks_datasource_and_watermark(tmp_path):
         assert data["watermark"] == "2025-01-03"
 
 
+def test_overview_recent_tasks_carry_chinese_type_label(tmp_path):
+    """概览最近任务行附 task_type_label（与 /api/tasks 同源）；行本身仍是原始记录（params 不解码）。"""
+    with _client(tmp_path) as client:
+        ctx = client.app.state.ctx
+        ctx.tasks.register("quick", lambda ctx_, params: {"ok": True})
+
+        def submit(task_type):
+            return ctx.tasks.submit(
+                TaskSpec(
+                    task_type=task_type, executor=f"fake.{task_type}", market=MARKET_CN_A,
+                    source="manual", params={"k": "v"}, handler="quick", lock_key=f"{task_type}:CN_A",
+                )
+            )
+
+        scan_id = submit("quality.scan")  # 辅助任务：不在注册中心，也有中文名
+        legacy_id = submit("legacy.type")  # 未知/已下线类型：回退显示代码
+        deadline = time.time() + 5
+        while time.time() < deadline and any(
+            ctx.tasks.get(task_id)["status"] != "SUCCESS" for task_id in (scan_id, legacy_id)
+        ):
+            time.sleep(0.02)
+
+        recent = {row["id"]: row for row in client.get("/api/overview").json()["data"]["recent_tasks"]}
+        assert recent[scan_id]["task_type_label"] == "质量扫描"
+        assert recent[legacy_id]["task_type_label"] == "legacy.type"
+        assert isinstance(recent[scan_id]["params"], str)
+
+
 def test_overview_on_empty_database(tmp_path):
     """空库概览仍返回完整字段，token/水位为空。"""
     with _client(tmp_path) as client:

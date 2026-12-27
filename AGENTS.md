@@ -80,6 +80,7 @@ data/                  # 运行时 DB/日志/staging（gitignore 根级锚定 /d
 | 表结构 / `src/yafip/core/schema.sql` | `src/yafip/data/migrations.py` + `bootstrap.py` 版本守卫 + `user_version`（当前 11）+ `docs/DATA_DICTIONARY.md` §2/§3 + `docs/ARCHITECTURE.md` §2 |
 | 配置键 `DEFAULTS` | `VALIDATORS` + `docs/ARCHITECTURE.md` §9 配置键清单 |
 | executor / task_type / 新数据源 | `src/yafip/data/executors.py` + `src/yafip/data/tasks/handlers.py` + `src/yafip/data/registry.py` + `docs/DATA_SOURCES.md` §4 + `docs/ARCHITECTURE.md` §4 |
+| 新增 task_type（含辅助任务） | 中文名登记到 `TASK_TYPE_LABELS` + `web/pages/tasks.js` 类型筛选选项（两者逐项一致，`test_api_executors` 守卫） |
 | 任务状态机 / 水位 / 派生层语义 | 对应 `docs/INVARIANTS.md` 条目（唯一规范源）；其它文档只留一句摘要 + 链接 |
 | 新增红线 | 在 `docs/INVARIANTS.md` 加行，并写可执行的「检查方式」（测试名或 grep 命令） |
 | 新 API 路由 / 错误码 | `docs/ARCHITECTURE.md` §8 错误码表 |

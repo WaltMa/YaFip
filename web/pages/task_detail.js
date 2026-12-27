@@ -74,7 +74,7 @@
       <div>
         <${Y.PageHeader}
           title=${"任务 " + Y.fmt.shortId(record.id)}
-          subtitle=${record.task_type + " · " + (record.executor || "-") + " · " + (record.market || "跨市场") + " · " + record.source}
+          subtitle=${(record.task_type_label || record.task_type) + " · " + (record.executor || "-") + " · " + (record.market || "跨市场") + " · " + record.source}
           extra=${html`<${antd.Space}>
             <${antd.Button} onClick=${function () { window.location.hash = "#/tasks"; }}>返回列表<//>
             ${active
@@ -128,7 +128,10 @@
                 <${antd.Descriptions} bordered column=${{ xs: 1, md: 2 }} size="small" style=${{ marginBottom: 16 }}>
                   <${antd.Descriptions.Item} label="任务 ID"><span className="mono">${record.id}</span><//>
                   <${antd.Descriptions.Item} label="状态">${record.status}<//>
-                  <${antd.Descriptions.Item} label="任务类型">${record.task_type}<//>
+                  <${antd.Descriptions.Item} label="任务类型">
+                    ${record.task_type_label || record.task_type}
+                    <span className="mono" style=${{ color: "#6b7280", marginLeft: 8 }} title="类型代码">${record.task_type}<//>
+                  <//>
                   <${antd.Descriptions.Item} label="执行器">${record.executor}<//>
                   <${antd.Descriptions.Item} label="市场">${record.market || "跨市场"}<//>
                   <${antd.Descriptions.Item} label="来源">${record.source}<//>

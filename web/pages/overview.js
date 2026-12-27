@@ -17,7 +17,8 @@
 
     const columns = [
       { title: "任务", dataIndex: "id", width: 110, render: (v) => html`<span className="mono">${fs.shortId(v)}</span>` },
-      { title: "任务类型", dataIndex: "task_type", width: 150 },
+      { title: "任务类型", dataIndex: "task_type", width: 160,
+        render: (v, r) => html`<span title=${v}>${(r && r.task_type_label) || v || "-"}<//>` },
       { title: "执行器", dataIndex: "executor", width: 150 },
       { title: "来源", dataIndex: "source", width: 90, render: (v) => html`<${Y.SourceTag} source=${v} />` },
       { title: "状态", dataIndex: "status", width: 100, render: (v) => html`<${Y.TaskStatusTag} status=${v} />` },

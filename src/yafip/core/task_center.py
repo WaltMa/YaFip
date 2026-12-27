@@ -458,11 +458,14 @@ class TaskCenter:
         executor: str | None = None,
         market: str | None = None,
         keyword: str | None = None,
+        keyword_task_types: list[str] | None = None,
         start: str | None = None,
         end: str | None = None,
         page: int = 1,
         page_size: int = 20,
     ) -> tuple[list[dict], int]:
+        """keyword_task_types：关键词额外按这些 task_type 命中（与模糊匹配 OR）。
+        界面显示的是类型中文名，按中文名搜索时由路由层翻译成 task_type 列表传入；core 不认识展示名。"""
         where: list[str] = []
         params: list[Any] = []
         if status:
@@ -482,9 +485,14 @@ class TaskCenter:
             where.append("market=?")
             params.append(market)
         if keyword:
-            where.append("(id LIKE ? OR stage LIKE ? OR message LIKE ? OR task_type LIKE ?)")
             like = f"%{keyword}%"
-            params.extend([like, like, like, like])
+            clauses = ["id LIKE ?", "stage LIKE ?", "message LIKE ?", "task_type LIKE ?"]
+            params.extend([like] * len(clauses))
+            matched = [task_type for task_type in (keyword_task_types or []) if task_type]
+            if matched:
+                clauses.append(f"task_type IN ({','.join('?' for _ in matched)})")
+                params.extend(matched)
+            where.append("(" + " OR ".join(clauses) + ")")
         if start:
             where.append("created_at >= ?")
             params.append(start)

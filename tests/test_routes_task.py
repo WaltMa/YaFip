@@ -85,6 +85,42 @@ def test_list_tasks_filters_and_paging(tmp_path):
         assert none.json()["data"]["total"] == 0
 
 
+def test_task_rows_carry_chinese_type_label_and_keyword_matches_label(tmp_path):
+    """列表/详情行带 task_type_label（与「任务提交」下拉同源），关键词可按中文名命中。"""
+    with _client(tmp_path) as client:
+        tasks = client.app.state.ctx.tasks
+        # lock_key=(task_type, market) 互斥，三类任务并行跑
+        range_id = _submit(tasks, "quick", lambda ctx, params: {}, task_type="bars.range", lock_key="bars.range:CN_A")
+        # 辅助任务不在注册中心，同样要有中文名
+        scan_id = _submit(tasks, "quick2", lambda ctx, params: {}, task_type="quality.scan", lock_key="quality.scan:CN_A")
+        # 未知/已下线类型：回退显示代码
+        legacy_id = _submit(tasks, "quick3", lambda ctx, params: {}, task_type="legacy.type", lock_key="legacy:CN_A")
+        for task_id in (range_id, scan_id, legacy_id):
+            _wait_status(tasks, task_id, {"SUCCESS"})
+
+        rows = {row["id"]: row for row in client.get("/api/tasks").json()["data"]["items"]}
+        assert rows[range_id]["task_type"] == "bars.range"
+        assert rows[range_id]["task_type_label"] == "日K指定区间同步"
+        assert rows[scan_id]["task_type_label"] == "质量扫描"
+        assert rows[legacy_id]["task_type_label"] == "legacy.type"
+
+        detail = client.get(f"/api/tasks/{range_id}").json()["data"]
+        assert detail["task_type"] == "bars.range"
+        assert detail["task_type_label"] == "日K指定区间同步"
+
+        def hit_ids(keyword):
+            items = client.get("/api/tasks", params={"keyword": keyword}).json()["data"]["items"]
+            return sorted(item["id"] for item in items)
+
+        # 中文名（含首尾空白）命中对应类型；按类型代码模糊匹配的行为不变；无命中仍为空
+        assert hit_ids("区间") == [range_id]
+        assert hit_ids("  区间 ") == [range_id]
+        assert hit_ids("质量扫描") == [scan_id]
+        assert hit_ids("bars.r") == [range_id]
+        assert hit_ids("不存在的关键词") == []
+        assert len(hit_ids("")) == 3
+
+
 def test_kill_pending_task_returns_killed_status(tmp_path):
     """排队任务被杀后立即是 KILLED，接口应回真实状态而非硬编码 STOPPING。"""
     with _client(tmp_path) as client:
