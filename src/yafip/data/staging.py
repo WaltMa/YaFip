@@ -350,6 +350,9 @@ class StagingStore:
         elif kind == KIND_INSTRUMENT:
             if "symbol" not in df.columns or df["symbol"].isna().any():
                 errors.append("instrument 单元缺少 symbol")
+            elif df["symbol"].duplicated().any():
+                # 股票名单与 ETF 名单合并进同一个单元：同一代码出现两次说明名单撞车
+                errors.append("instrument 单元 symbol 重复")
         elif kind == KIND_METRIC:
             if "symbol" not in df.columns or "metric_key" not in df.columns:
                 errors.append("metric 单元缺少 symbol/metric_key")

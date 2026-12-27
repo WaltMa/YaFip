@@ -111,7 +111,9 @@ def _build_instrument_records(df: pd.DataFrame, market: str) -> list[dict]:
             "list_date": r.get("list_date"),
             "delist_date": r.get("delist_date"),
             "status": r.get("list_status") or r.get("status"),
-            "ext_json": None,
+            # 源提供的扩展字段（如 ETF 的基金类型/业绩基准/管理人，JSON 字符串）；
+            # CSV 往返后缺失值是 NaN，归一为 None 再落库
+            "ext_json": _text(r.get("ext_json")),
         })
     return records
 
@@ -178,6 +180,7 @@ def _sync(
                 "market": market,
                 "as_of_date": None,
                 "instrument_rows": 0,
+                "etf_rows": 0,
                 "metric_rows": 0,
                 "reused_units": committed,
                 "batches": [],
@@ -191,6 +194,8 @@ def _sync(
     ctx.progress(20, "获取标的基本信息", market)
     try:
         df_stocks = source.get_stock_list(market)
+        # 场内 ETF 名单（源的 正向名单）；None = 该源不提供，只同步股票
+        df_funds = source.get_fund_list(market)
     except FatalDataSourceError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -198,9 +203,12 @@ def _sync(
     if df_stocks is None or df_stocks.empty:
         raise DataSourceError("标的列表为空：请检查数据源 token 与积分")
     mapped = _map_codes(df_stocks, market)
+    mapped_funds = _map_codes(df_funds, market) if df_funds is not None and not df_funds.empty else None
     if symbols:
         mapped = mapped[mapped["symbol"].isin(symbols)]
-    if mapped.empty:
+        if mapped_funds is not None:
+            mapped_funds = mapped_funds[mapped_funds["symbol"].isin(symbols)]
+    if mapped.empty and (mapped_funds is None or mapped_funds.empty):
         raise DataSourceError("指定标的未在标的列表中找到，请检查 symbol 与市场")
     ctx.checkpoint()
 
@@ -224,6 +232,15 @@ def _sync(
     ctx.checkpoint()
 
     instrument_records = _build_instrument_records(mapped, market)
+    etf_rows = 0
+    if mapped_funds is not None and not mapped_funds.empty:
+        # ETF 与股票写进同一个 instrument 单元（单事务、复用语义不变）。
+        # 正常不会撞代码；真撞上时以股票记录为准，保证结果确定。
+        if not mapped.empty:
+            mapped_funds = mapped_funds[~mapped_funds["symbol"].isin(set(mapped["symbol"]))]
+        fund_records = _build_instrument_records(mapped_funds, market)
+        etf_rows = len(fund_records)
+        instrument_records += fund_records
     metric_records = _build_metric_records(mv, as_of) if mv is not None else []
 
     ctx.progress(70, "写入 staging", f"instrument={len(instrument_records)} metric={len(metric_records)}")
@@ -262,6 +279,7 @@ def _sync(
         "market": market,
         "as_of_date": as_of,
         "instrument_rows": len(instrument_records),
+        "etf_rows": etf_rows,
         "metric_rows": len(metric_records),
         "batches": [batch_id],
         "message": "元数据同步完成",

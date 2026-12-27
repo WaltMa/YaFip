@@ -9,7 +9,7 @@ web/ (UMD 前端) ──fetch──> api/ (FastAPI 路由，含 /api/derived/*)
                                 │ get_ctx → AppContext (context.py)
                                 ▼
                         data/ (业务层)
-           service(提交校验) · fetcher(抓取编排) · whitelist · quality · staging
+           service(提交校验) · fetcher(抓取编排) · whitelist(+etf_catalog 精选清单) · quality · staging
            derived/(派生层：adjuster · aggregate · indicators · dsl · state · repository · service · params · definitions)
                                 │                    │
                         executors.py(注册表)   repository.py(读写) + derived/repository.py(派生读写)
@@ -51,7 +51,8 @@ web/ (UMD 前端) ──fetch──> api/ (FastAPI 路由，含 /api/derived/*)
 
 关系要点：
 - 白名单成员可 JOIN instrument 取名称/类型；日 K 覆盖事实以 `bar_daily` 为准（**无 fetch_progress**）；
-- 白名单只进不出与 CN_A 手工新增门禁见 I-03、I-23（`infer_asset_type` 只做元数据标注，不作门禁依据）；
+- 白名单只进不出与 CN_A 手工新增门禁见 I-03、I-23（股票按代码段、ETF 只认元数据里的 `asset_type='ETF'`；`infer_asset_type` 只做元数据标注，不作门禁与路由依据）；
+- ETF 与股票同表同链路（I-26）：`instrument.asset_type='ETF'` 的行来自 `fund_basic` 的名称识别正向名单（与股票写入同一个 instrument 单元，`ext_json` 存基金类型/业绩基准/管理人等）；行情与因子同表，单位同股票；精选清单是代码常量（`src/yafip/data/etf_catalog.py`），不是另一张表；
 - 复权价查询时用 CTE（`repository.daily_query`），LEFT JOIN + anchor 兜底（无因子不丢行）；
 - 元数据全量、日 K 仅白名单（incremental 强制；range 显式 symbols 豁免）；
 - 派生层覆盖所有有原始 bar 的标的（含 `bars.range` 补过的非白名单标的），策略标的池仍默认取白名单；
@@ -75,7 +76,9 @@ POST /api/tasks {task_type, executor, market, params}
         单批 manifest 规模与单次写事务时长被封顶（逐单元重写 manifest 的总成本 O(N²)→O(N)；写锁秒级），
         中断时已提交段已落库、重跑按 applied 跳过，未提交段按 validated 复用；
         commit_units 单事务 upsert，COMMIT 成功后才标 applied（I-18），跨 batch，单写队列 _COMMIT_LOCK；
-        同批次 manifest 只读一次、applied 按批次一次性标记
+        同批次 manifest 只读一次、applied 按批次一次性标记；
+        按标的取数的路径（symbol-centric 源、ETF 回填）里每个标的批用独立的 batch 目录（`-wNN` 后缀）——
+        单元文件路径 = batch 目录/日期/kind，多批共用会让后一批覆盖前一批同日的单元文件（I-26）
   → 仅 bars.incremental 且整次无失败且未带显式 symbols → sync_state.last_trade_date 推进到窗口最后开市日
   → 任务 SUCCESS（守卫 UPDATE 生效）→ success_hooks：staging.cleanup_succeeded 自动清理
     （读 sync_state 水位，保留规则与手动 /api/system/cleanup 相同；回调异常仅 WARN，不影响任务状态）
@@ -88,8 +91,11 @@ POST /api/tasks {task_type, executor, market, params}
 - 未收盘截止到最近一个已收盘的开市日（按市场本地时区+时间判定，US 不依赖服务器日期）；增量带显式 symbols 不推进整市场水位；水位已最新（start>end）时空窗口 no-op 成功（I-21）。
 - 源有数据但 0 命中时，目标标的均已知则按上市前/停牌/退市等合法无成交跳过；存在源不覆盖标的才判失败且不推水位（I-21）。
 - akshare 单标的失败只跳过该标的，失败清单经 `df.attrs["failed_symbols"]` 传出并汇总进任务结果 `result["failed_symbols"]`（任务详情可见），水位仍推进（避免退市标卡死整市场）；缺失数据用日K区间/修复或质量页一键补缺。
+- 股票与 ETF 混编的按日抓取（唯一规范源 I-26）：fetcher 每个交易日把白名单整体交给 `get_daily(symbols)` / `get_adj_factor(symbols)`，tushare 适配器按 `repository.asset_types` 分流——股票走 `daily`/`adj_factor`、ETF 走 `fund_daily`/`fund_adj` 后合并；被请求的任一接口返回空表即当日失败、整日回退（两类接口发布时间不同，不得只入库先到的一类）。纯股票白名单的请求数不变。
+- ETF 历史回填（唯一规范源 I-26）：`bars.range` + 显式 `symbols` 且全为元数据里的 ETF 时走按标的取数（`fetcher._use_etf_backfill` / `_etf_window`）——行情与因子都取窗口（`get_daily_window` / `get_adj_window`，逐标的按上市日收窄起点、按自然年 8 年分页），内存中按日切分后走与按日路径相同的写单元/校验/提交；行情或因子任一失败的标的整体剔除并进 `failed_symbols`；上市前的交易日不计失败。股票与 ETF 混编的指定同步仍走逐日请求。新加入白名单的 ETF 必须回填一次历史（增量只从水位往后抓），白名单页「精选ETF」弹窗按「已在白名单，且没有行情 / 行情止于水位之前 / 首根 K 线晚于上市日（容忍 10 天）」给出回填入口——第三条专门覆盖「导入后先跑了增量」的顺序：末根对齐水位但历史整体缺失。
 - 交易日历只按缺失窗口补拉（tushare dense 10 年分段逐段落库、重跑只拉剩余段；akshare sparse >31 天判洞）；增量推进水位前做密度守卫——跨度 >1 年且 <150 交易日/年时不推进水位并写任务 message「日历疑似空洞」（I-22）。实现于 `src/yafip/data/calendar.py`（`Fetcher._ensure_calendar` 等为薄委托，meta 同步复用）；dense 源回填/补洞时某段抓取后仍有缺失即任务失败——tushare 客户端对 HTTP ≥ 400 返回空表而不抛异常，静默留洞会让水位越过未抓取的交易日；纯尾部请求源未返回数据时只写 WARN（I-25）。
 - meta 同步（CN_A）：市值口径日 `as_of` = 市场本地最近**已收盘**交易日（与增量窗口同口径），同步前先补齐近 60 天日历缺窗；市值接口返回空即任务失败，不以 0 行市值报成功（I-25）。
+- meta 同步（CN_A）同时同步全部场内 ETF：`get_stock_list` 与 `get_fund_list` 的结果写进同一个 instrument 单元（单事务，复用语义不变），ETF 没有市值所以不产生 `instrument_metric` 行；基金名单取空即整体失败。任务结果多一个 `etf_rows`。
 
 ### 3.1 辅助任务（直连提交）
 
@@ -111,8 +117,10 @@ ExecutorSpec(name, task_type, source, markets, handler, params_schema, implement
 
 | 源 | 市场 | 接口 | 复权 | 市值 |
 |---|---|---|---|---|
-| tushare | CN_A | stock_basic / daily / adj_factor / daily_basic / trade_cal | FACTOR | 有（meta 落 instrument_metric） |
+| tushare | CN_A | 股票：stock_basic / daily / adj_factor / daily_basic；ETF：fund_basic / fund_daily / fund_adj；trade_cal | FACTOR（股票与 ETF 同口径） | 有（meta 落 instrument_metric；ETF 无市值） |
 | akshare | HK/US | Sina：stock_hk_hist_sina / stock_us_hist_sina / index_*_daily_sina；日历由指数日K推导 | NONE/1.0 | 无（白名单手工维护） |
+
+tushare 是 `fetch_unit="date"` 的源，额外实现 `get_fund_list` 与 `get_daily_window` / `get_adj_window`（仅用于 ETF 回填）。基金接口的调用形态、行数上限与触顶降级见 `DATA_SOURCES.md` §1.1；各接口上限常量在 `src/yafip/data/tushare_source.py` 的 `ROW_LIMITS`。
 
 限频：`fetch.rpm / meta_rpm` 令牌桶 + 服务端限频协商（协商值不被配置覆盖）；实测东财(EM)接口会触发 IP 限流 → 港美股走 Sina。详见 `DATA_SOURCES.md`。
 
@@ -133,6 +141,8 @@ ExecutorSpec(name, task_type, source, markets, handler, params_schema, implement
 - 页面注册 `Y.pages.xxx`：overview/data_source/data_fetch(任务提交)/data_explore/data_kline/data_quality/data_whitelist/tasks/task_detail/system_settings/system_audit/system_about；数据源页面注册 key 为 `data_source`，路由为 `#/data/source`。
 - 动态任务表单按 `GET /api/executors` 的 `params_schema` 渲染。
 - `web/pages/kline.js` 用 `web/vendor/echarts.js` 画主图（candlestick + MA/BOLL）、成交量副图与可切换的 MACD/KDJ/RSI/自定义指标；指标参数与实例由 `Y.klineChart` 暴露，冒烟测试据此做契约断言。派生 API 集中在 `src/yafip/api/routes_derived.py`（`/api/derived/kline|indicators|profiles|rebuild|state|export`）。`/api/derived/kline` 对单个指标实例的参数/表达式错误做实例级隔离（HTTP 200 + `indicator_errors`，行情照常返回，导出仍严格校验）；`/api/derived/indicators` 支持 `include_disabled=1` 返回停用项供管理列表。
+- 白名单页（`web/pages/whitelist.js`）：「精选ETF」弹窗是独立的展示组件 `EtfCatalogModal`（挂在 `Y.etfCatalogModal`，冒烟测试直接渲染模板），数据来自 `GET /api/whitelist/etf-catalog`（精选清单 + 每只的状态：可导入 / 不在元数据 / 不是 ETF；是否已在白名单；历史是否待回填）；「导入所选」调 `POST /api/whitelist/etf-catalog/import`（逐只走手工新增的门禁与审计，无法导入的逐只返回原因）；「回填历史」提交 `bars.range`（`tushare.bars.range`，显式 symbols，起点 `2003-12-01`、截止到昨日）。明细表有「类型」列（ETF 无市值）。
+- 价格显示精度由后端统一决定：`/api/derived/kline` 与 `/api/data/daily` 响应随带 `asset_type` 与 `price_digits`（规则 `src/yafip/data/market.py` 的 `price_digits`：ETF 3 位，其余 2 位），前端只读 `price_digits`、不按代码前缀猜；数值本身在各层都不舍入（I-26）。
 
 ## 8. 错误码（src/yafip/api/responses.py）
 
@@ -140,4 +150,4 @@ ExecutorSpec(name, task_type, source, markets, handler, params_schema, implement
 
 ## 9. 配置键（src/yafip/config.py DEFAULTS）
 
-`server.port=8203 · server.stop_wait_sec=0 · task.max_concurrency=10 · task.cpu_ratio=0.10 · task.cpu_budget_ratio=0.50 · fetch.rpm=120 · fetch.meta_rpm=1 · fetch.timeout_sec=15 · fetch.retry_max=3 · data.start_date=2003-12-01 · whitelist.metric=total_mv（预留，当前无读取方，口径硬编码 total_mv） · whitelist.threshold_wan=2000000.0 · staging.retention_days=30 · task.retention_days=90 · sse.heartbeat_sec=15`；`server.stop_wait_sec=0` 时 `/api/system/stop` 不设等待上限，关闭阶段 `src/yafip/server.py` 用 `or 5.0` 兜底等待 5 秒；非零值按配置秒数作为普通停止的等待上限（超时强制退出）；`datasource.*` 仅「数据源配置」页读写。A 股元数据只收录当前上市（L）股票（单次 `stock_basic` 调用），见 `src/yafip/data/tushare_source.py`。
+`server.port=8203 · server.stop_wait_sec=0 · task.max_concurrency=10 · task.cpu_ratio=0.10 · task.cpu_budget_ratio=0.50 · fetch.rpm=120 · fetch.meta_rpm=1 · fetch.timeout_sec=15 · fetch.retry_max=3 · data.start_date=2003-12-01 · whitelist.metric=total_mv（预留，当前无读取方，口径硬编码 total_mv） · whitelist.threshold_wan=2000000.0 · staging.retention_days=30 · task.retention_days=90 · sse.heartbeat_sec=15`；`server.stop_wait_sec=0` 时 `/api/system/stop` 不设等待上限，关闭阶段 `src/yafip/server.py` 用 `or 5.0` 兜底等待 5 秒；非零值按配置秒数作为普通停止的等待上限（超时强制退出）；`datasource.*` 仅「数据源配置」页读写。A 股元数据只收录当前上市（L）股票（单次 `stock_basic` 调用）与场内存续（L）的 ETF（单次 `fund_basic` 调用，按名称识别，`fetch.meta_rpm` 限频），见 `src/yafip/data/tushare_source.py`。

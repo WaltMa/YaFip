@@ -139,22 +139,29 @@
     return (num > 0 ? "+" : "") + num.toFixed(2) + "%";
   }
 
-  function formatChange(value) {
+  // 价格显示小数位：接口响应随带 price_digits（ETF 为 3，如 1.234 / +0.012），缺省 2 位
+  function priceDigitsOf(payload) {
+    return Y.fmt.priceDigits(payload);
+  }
+
+  function formatChange(value, digits) {
     const num = Number(value);
     if (value === null || value === undefined || isNaN(num)) return "-";
-    return (num > 0 ? "+" : "") + num.toFixed(2);
+    const places = digits === 3 ? 3 : 2;
+    return (num > 0 ? "+" : "") + num.toFixed(places);
   }
 
   // axis 触发的 tooltip：日期 + 开高低收/涨跌/量额 + 各指标线（按系列颜色）
-  function tooltipHTML(params, items) {
+  function tooltipHTML(params, items, digits) {
     if (!Array.isArray(params) || !params.length) return "";
     const item = (items || [])[params[0].dataIndex] || {};
+    const places = digits === 3 ? 3 : 2;
     const parts = ['<div style="font-weight:600">' + (item.bar_date || params[0].axisValue || "") + "</div>"];
     parts.push(
-      '<div style="margin-top:4px">开：' + formatNum(item.open, 2) + "　高：" + formatNum(item.high, 2) +
-        "　低：" + formatNum(item.low, 2) + "　收：" + formatNum(item.close, 2) + "</div>"
+      '<div style="margin-top:4px">开：' + formatNum(item.open, places) + "　高：" + formatNum(item.high, places) +
+        "　低：" + formatNum(item.low, places) + "　收：" + formatNum(item.close, places) + "</div>"
     );
-    parts.push("<div>涨跌：" + formatChange(item.change) + "（" + formatPct(item.pct_chg) + "）</div>");
+    parts.push("<div>涨跌：" + formatChange(item.change, places) + "（" + formatPct(item.pct_chg) + "）</div>");
     parts.push("<div>成交量：" + formatVol(item.vol) + "　成交额：" + formatVol(item.amount) + "</div>");
     params.forEach(function (param) {
       if (param.seriesType === "candlestick" || param.seriesName === "成交量") return;
@@ -171,7 +178,7 @@
   // ---------------------------------------------------------------------
   // 图表配置：主图（K 线 + 均线/布林带）+ 成交量 + 可切换的副图指标
   // ---------------------------------------------------------------------
-  function buildOption(items, series, main, subKind, subColors, volMaColor, subLabel) {
+  function buildOption(items, series, main, subKind, subColors, volMaColor, subLabel, priceDigits) {
     const rows = items || [];
     const data = series || {};
     const palette = subColors && subColors.length ? subColors : SUB_COLORS;
@@ -261,7 +268,7 @@
       tooltip: {
         trigger: "axis",
         axisPointer: { type: "cross" },
-        formatter: function (params) { return tooltipHTML(params, rows); },
+        formatter: function (params) { return tooltipHTML(params, rows, priceDigits); },
       },
       axisPointer: { link: [{ xAxisIndex: "all" }] },
       grid: grids,
@@ -291,6 +298,7 @@
     formatVol: formatVol,
     formatPct: formatPct,
     formatChange: formatChange,
+    priceDigitsOf: priceDigitsOf,
     tooltipHTML: tooltipHTML,
   };
 
@@ -462,7 +470,7 @@
           instanceRef.current.setOption(
             buildOption(
               kline.items || [], kline.indicator_series || {}, main, effectiveSub,
-              [subColor].concat(SUB_COLORS.slice(1)), volMaColor, subLabel
+              [subColor].concat(SUB_COLORS.slice(1)), volMaColor, subLabel, priceDigitsOf(kline)
             ),
             true
           );
@@ -477,7 +485,7 @@
         const data = await Y.api("/data/instruments" + Y.qs({ market: market, page_size: 20, keyword: keyword }));
         setOptions(
           (data.items || []).map(function (item) {
-            return { value: item.symbol, label: item.market + " " + item.symbol + " " + (item.name || "") };
+            return { value: item.symbol, label: Y.fmt.instrumentLabel(item) };
           })
         );
       } catch (err) {

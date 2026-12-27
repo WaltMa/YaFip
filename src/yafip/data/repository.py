@@ -233,6 +233,79 @@ class Repository:
                 result[str(row["symbol"])] = str(value) if value else None
         return result
 
+    def asset_types(self, market: str, symbols: Iterable[str]) -> dict[str, str]:
+        """批量读取资产类型（股票/ETF 接口路由与白名单门禁的依据）。
+
+        只认 instrument 落库的 asset_type（源的正向名单）；不在 instrument 的标的不在返回里，
+        调用方按「未知」处理——代码前缀不是路由依据（I-26）。
+        """
+        market = require_market(market)
+        wanted = sorted({str(s) for s in symbols})
+        result: dict[str, str] = {}
+        for index in range(0, len(wanted), 500):
+            chunk = wanted[index:index + 500]
+            marks = ",".join("?" for _ in chunk)
+            rows = self.db.query(
+                f"SELECT symbol, asset_type FROM instrument WHERE market=? AND symbol IN ({marks})",
+                [market, *chunk],
+            )
+            for row in rows:
+                value = row["asset_type"]
+                if value:
+                    result[str(row["symbol"])] = str(value).upper()
+        return result
+
+    def instruments_by_symbols(self, market: str, symbols: Iterable[str]) -> dict[str, dict]:
+        """按代码批量读取 instrument（name/asset_type/list_date/status/ext_json…）；缺失的不在返回里。"""
+        market = require_market(market)
+        wanted = sorted({str(s) for s in symbols})
+        result: dict[str, dict] = {}
+        for index in range(0, len(wanted), 500):
+            chunk = wanted[index:index + 500]
+            marks = ",".join("?" for _ in chunk)
+            rows = self.db.query(
+                f"SELECT symbol, name, asset_type, exchange, currency, list_date, delist_date, "
+                f"status, ext_json FROM instrument WHERE market=? AND symbol IN ({marks})",
+                [market, *chunk],
+            )
+            for row in rows:
+                result[str(row["symbol"])] = dict(row)
+        return result
+
+    def asset_type_of(self, market: str, symbol: str) -> str | None:
+        """单个标的落库的资产类型；不在 instrument 里返回 None。"""
+        return self.asset_types(market, [symbol]).get(symbol)
+
+    def has_asset_type(self, market: str, asset_type: str) -> bool:
+        """该市场是否已有某一资产类型的元数据（如「ETF 名单是否已同步」）。"""
+        found = self.db.scalar(
+            "SELECT 1 FROM instrument WHERE market=? AND asset_type=? LIMIT 1",
+            (require_market(market), asset_type),
+            default=None,
+        )
+        return found is not None
+
+    def bar_coverage(self, market: str, symbols: Iterable[str]) -> dict[str, dict]:
+        """已有行情的标的：{symbol: {first_date, last_date, rows}}——判断某标的历史是否已回填。"""
+        market = require_market(market)
+        wanted = sorted({str(s) for s in symbols})
+        result: dict[str, dict] = {}
+        for index in range(0, len(wanted), 500):
+            chunk = wanted[index:index + 500]
+            marks = ",".join("?" for _ in chunk)
+            rows = self.db.query(
+                f"SELECT symbol, MIN(trade_date) AS first_date, MAX(trade_date) AS last_date, "
+                f"COUNT(*) AS rows FROM bar_daily WHERE market=? AND symbol IN ({marks}) GROUP BY symbol",
+                [market, *chunk],
+            )
+            for row in rows:
+                result[str(row["symbol"])] = {
+                    "first_date": str(row["first_date"]) if row["first_date"] else None,
+                    "last_date": str(row["last_date"]) if row["last_date"] else None,
+                    "rows": int(row["rows"] or 0),
+                }
+        return result
+
     def known_symbols(self, market: str, symbols: Iterable[str]) -> set[str]:
         """给定集合中「源侧已知」的标的：instrument 存在或历史上落过行情。
 
@@ -687,13 +760,16 @@ class Repository:
             extra = f" AND symbol IN ({','.join('?' for _ in symbols)})"
             params.extend(symbols)
         if start and end:
+            # 占位符顺序：日期区间在前、symbols 在后。此前这里传的是 [*params, start, end]，
+            # 标的代码被绑到 BETWEEN 上；SQLite 动态类型不报错，只是静默匹配不到任何行，
+            # 导致带 symbols 的子集扫描从不标记、过期问题从不被清除。
             self.db.execute(
                 f"""
                 UPDATE data_quality_issue SET detected_at = ''
                 WHERE check_type=? AND market=? AND resolved=0
                   AND (trade_date = '' OR trade_date BETWEEN ? AND ?){extra}
                 """,
-                [*params, start, end],
+                [check_type, market, start, end, *(symbols or [])],
             )
         else:
             self.db.execute(

@@ -18,6 +18,7 @@ from yafip.data.derived import indicators as ind
 from yafip.data.derived.aggregate import PERIODS
 from yafip.data.derived.errors import DerivedParamError
 from yafip.data.derived.service import EXPORT_MAX_ROWS
+from yafip.data.market import price_digits
 
 router = APIRouter(prefix="/api/derived", tags=["derived"])
 
@@ -75,11 +76,14 @@ def kline(
 ):
     ctx = get_ctx(request)
     start_date, end_date = date_range(start, end)
-    return ok(
-        ctx.derived.kline(
-            market, symbol, period, adj_mode, start_date, end_date, parse_indicators(indicators)
-        )
+    payload = ctx.derived.kline(
+        market, symbol, period, adj_mode, start_date, end_date, parse_indicators(indicators)
     )
+    # 价格显示精度由后端统一给出（ETF 3 位小数）：数值本身不舍入，只决定前端显示几位
+    asset_type = ctx.repo.asset_type_of(market, symbol)
+    payload["asset_type"] = asset_type
+    payload["price_digits"] = price_digits(asset_type)
+    return ok(payload)
 
 
 # ---------------------------------------------------------------------------

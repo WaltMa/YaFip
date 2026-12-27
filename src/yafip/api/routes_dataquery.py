@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 
 from yafip.api.deps import get_ctx
 from yafip.api.responses import ApiError, ok, page
-from yafip.data.market import MARKET_CN_A
+from yafip.data.market import MARKET_CN_A, price_digits
 
 router = APIRouter(prefix="/api/data", tags=["dataquery"])
 
@@ -59,10 +59,14 @@ def daily(
     items = ctx.repo.daily_query(market, symbol, start, end, price_type=price_type, limit=limit)
     # 长区间静默截断会让「近年数据消失」且无提示：附带 total / has_more
     total = ctx.repo.daily_count(market, symbol, start, end)
+    # 价格显示精度由后端统一给出（ETF 3 位小数）：数值本身不舍入，只决定前端显示几位
+    asset_type = ctx.repo.asset_type_of(market, symbol)
     return ok(
         {
             "market": market,
             "symbol": symbol,
+            "asset_type": asset_type,
+            "price_digits": price_digits(asset_type),
             "price_type": price_type,
             "start": start,
             "end": end,

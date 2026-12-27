@@ -767,3 +767,20 @@ def test_remove_batch_dir_deletes_row_before_dir(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError):
         store._remove_batch_dir(store._batch_dir(DATASET_BARS, MARKET, "b-rm"))
     assert db.query_one("SELECT * FROM staging_batch WHERE batch_id='b-rm'") is None
+
+
+def test_validate_instrument_rejects_duplicate_symbol(tmp_path):
+    """股票名单与 ETF 名单合并进同一个 instrument 单元：同一代码出现两次必须拒收。"""
+    db, repo, store = make_store(tmp_path)
+    csv = store.write_unit(
+        batch_id="b-dup", task_id="t1", task_type="meta.sync_all", executor="tushare.meta.sync_all",
+        source="tushare", market=MARKET, dataset=DATASET_META, unit_key="meta",
+        kind=KIND_INSTRUMENT,
+        df=pd.DataFrame([
+            {"symbol": "513100.SH", "asset_type": "ETF"},
+            {"symbol": "600519.SH", "asset_type": "STOCK"},
+            {"symbol": "513100.SH", "asset_type": "STOCK"},
+        ]),
+        params_snapshot={},
+    )
+    assert store.validate_unit(csv, market=MARKET, kind=KIND_INSTRUMENT) == ["instrument 单元 symbol 重复"]

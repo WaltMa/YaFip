@@ -82,6 +82,16 @@
         end: range[1].format("YYYY-MM-DD"),
       };
     },
+    // 标的下拉项文案：市场 代码 名称；ETF 追加类型标记（各页统一，便于与股票区分）
+    instrumentLabel(item) {
+      if (!item) return "";
+      const type = item.asset_type === "ETF" ? "（ETF）" : "";
+      return item.market + " " + item.symbol + (item.name ? " " + item.name : "") + type;
+    },
+    // 价格显示小数位：接口响应随带 price_digits（ETF 为 3），缺省 2 位
+    priceDigits(payload) {
+      return payload && payload.price_digits === 3 ? 3 : 2;
+    },
   };
 
   Y.notifyError = function (error) {

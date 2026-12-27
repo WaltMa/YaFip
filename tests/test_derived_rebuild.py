@@ -124,6 +124,38 @@ def test_fingerprint_tracks_pre_close_and_units(tmp_path):
         db.close_all()
 
 
+def test_scaled_rounds_and_keeps_adjacent_third_decimals_apart():
+    """整数化必须四舍五入：向零截断时 1.000 与 1.001 都得 1000，末位修正检测不到。"""
+    assert [state._scaled([value], 1000.0) for value in (1.0, 1.001, 1.002, 1.003)] == [1000, 1001, 1002, 1003]
+    assert state._scaled([None, float("nan"), 1234.567, 2], 1000.0) == 1234567 + 2000
+    for k in range(1000, 3000):
+        assert state._scaled([k / 1000.0], 1000.0) == k
+
+
+def test_fingerprint_detects_third_decimal_changes(tmp_path):
+    """行情数值列按 0.001 入指纹：ETF 的三位小数价格、带小数的量额，末位被修正都要显式过期。"""
+    db = make_db(tmp_path)
+    try:
+        seed_symbol(db)
+        repo = DerivedRepository(db)
+        db.execute(
+            "UPDATE bar_daily SET close=1.000, amount=1234.567, vol=100.001 WHERE trade_date=?", (DATES[1],)
+        )
+        before = repo.current_fingerprint("CN_A", "600519.SH")
+        db.execute("UPDATE bar_daily SET close=1.001 WHERE trade_date=?", (DATES[1],))
+        assert repo.current_fingerprint("CN_A", "600519.SH") != before, "收盘价末位 +0.001 必须改变指纹"
+        db.execute("UPDATE bar_daily SET amount=1234.568 WHERE trade_date=?", (DATES[1],))
+        after_amount = repo.current_fingerprint("CN_A", "600519.SH")
+        assert after_amount != before, "成交额小数部分修正必须改变指纹"
+        db.execute("UPDATE bar_daily SET vol=100.002 WHERE trade_date=?", (DATES[1],))
+        assert repo.current_fingerprint("CN_A", "600519.SH") != after_amount, "成交量小数部分修正必须改变指纹"
+        # 重建路径（DataFrame）与检测路径（SQL 行）仍逐位一致
+        bars, factors, fingerprint = repo.read_symbol("CN_A", "600519.SH")
+        assert fingerprint == state.fingerprint_from_frame(bars, factors) == repo.current_fingerprint("CN_A", "600519.SH")
+    finally:
+        db.close_all()
+
+
 def test_read_snapshot_is_deferred_and_released(tmp_path):
     db = make_db(tmp_path)
     try:

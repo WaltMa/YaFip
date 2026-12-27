@@ -6,6 +6,17 @@
   const React = window.React;
   const dayjs = window.dayjs;
 
+  // 质量检查类型（筛选下拉与表格「类型」列共用；表格只显示中文，代码放在悬停提示里）
+  const CHECK_TYPES = [
+    { value: "invalid_ohlc", label: "异常行情" },
+    { value: "adj_missing", label: "复权因子缺失" },
+    { value: "preclose_mismatch", label: "前收不连续" },
+    { value: "missing_days", label: "缺失交易日" },
+    { value: "row_count_anomaly", label: "单日行数异常" },
+  ];
+  const CHECK_LABELS = {};
+  CHECK_TYPES.forEach(function (item) { CHECK_LABELS[item.value] = item.label; });
+
   function Quality() {
     const [market, setMarket] = React.useState("CN_A");
     const [page, setPage] = React.useState(1);
@@ -100,7 +111,7 @@
 
     const issueColumns = [
       { title: "市场", dataIndex: "market", width: 70, render: (v) => v || "-" },
-      { title: "类型", dataIndex: "check_type", width: 150 },
+      { title: "类型", dataIndex: "check_type", width: 150, render: (v) => html`<span title=${v}>${CHECK_LABELS[v] || v}<//>` },
       { title: "标的", dataIndex: "symbol", width: 120, render: (v) => v || "-" },
       { title: "日期", dataIndex: "trade_date", width: 120, render: (v) => v || "-" },
       { title: "详情", dataIndex: "detail" },
@@ -169,12 +180,7 @@
             style=${{ width: 200 }}
             value=${checkType || undefined}
             onChange=${function (value) { setCheckType(value || ""); setPage(1); }}
-            options=${[
-              { value: "invalid_ohlc", label: "异常行情" },
-              { value: "adj_missing", label: "复权因子缺失" },
-              { value: "missing_days", label: "缺失交易日" },
-              { value: "row_count_anomaly", label: "单日行数异常" },
-            ]}
+            options=${CHECK_TYPES}
           />`}
         >
           <${antd.Table}

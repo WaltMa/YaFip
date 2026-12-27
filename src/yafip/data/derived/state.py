@@ -17,18 +17,26 @@ from yafip.data.derived.indicators import CONFIG_VERSION
 # pre_close 参与派生行（pre_close_raw/qfq、change_qfq、pct_chg）计算，必须纳入指纹；
 # 单位列虽由市场常量决定，但会被复制进派生行，口径变化同样需要触发重建。
 BAR_COLUMNS = ("open", "high", "low", "close", "pre_close", "vol", "amount")
-# 价格按 0.01 取整；成交量、成交额按整数取整
+# 行情数值列统一按 0.001 取整：ETF 报价是 3 位小数（1.234），股票与 ETF 的成交量
+# （科创板按股成交折成手）、成交额也都带小数。按 0.01 / 整数取整会把这些末位丢掉，
+# 数据源修正末位时指纹不变、过期检测发现不了。
+# scale 的变更 = 指纹组成变更，必须递增 CONFIG_VERSION。
 BAR_SCALES = {
-    "open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0,
-    "pre_close": 100.0, "vol": 1.0, "amount": 1.0,
+    "open": 1000.0, "high": 1000.0, "low": 1000.0, "close": 1000.0,
+    "pre_close": 1000.0, "vol": 1000.0, "amount": 1000.0,
 }
 UNIT_COLUMNS = ("currency", "vol_unit", "amount_unit")
 FACTOR_SCALE = 1_000_000.0
 
 
 def _scaled(values: Sequence[Any], scale: float) -> int:
-    """整数化求和：NULL/NaN 跳过，其余向零截断。"""
-    return sum(int(value * scale) for value in values if value is not None and value == value)
+    """整数化求和：NULL/NaN 跳过，其余四舍五入到 scale 精度。
+
+    不能向零截断：浮点乘法误差会让相邻的两个三位小数截断成同一个整数
+    （1.000 与 1.001 都得 1000，约 0.6% 的相邻对会撞车），
+    末位被修正时指纹不变。四舍五入对合法的 k/1000 取值是单射。
+    """
+    return sum(int(round(value * scale)) for value in values if value is not None and value == value)
 
 
 def _latest(dates: Sequence[Any]) -> str:

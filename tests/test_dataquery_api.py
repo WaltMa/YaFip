@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pandas as pd
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -97,3 +98,38 @@ def test_daily_response_reports_total_and_truncation(tmp_path):
     data = resp.json()["data"]
     assert data["total"] == 3
     assert data["has_more"] is False
+
+
+def test_daily_api_reports_price_digits_by_asset_type(tmp_path):
+    """/api/data/daily 随带 asset_type / price_digits：ETF 价格按 3 位小数显示，返回的数值不舍入。"""
+    client, db, repo = make_client(tmp_path)
+    repo.upsert_instrument(
+        MARKET_CN_A,
+        [
+            {"symbol": "600519.SH", "name": "贵州茅台", "asset_type": "STOCK"},
+            {"symbol": "513100.SH", "name": "纳指ETF", "asset_type": "ETF"},
+        ],
+        source="tushare",
+    )
+    repo.upsert_bars(
+        MARKET_CN_A,
+        pd.DataFrame(
+            [
+                {"symbol": "513100.SH", "trade_date": "2026-12-24", "open": 1.234, "high": 1.251, "low": 1.23,
+                 "close": 1.246, "pre_close": 1.234, "vol": 1000.0, "amount": 124.0},
+                {"symbol": "600519.SH", "trade_date": "2026-12-24", "open": 1500.0, "high": 1520.0, "low": 1490.0,
+                 "close": 1512.34, "pre_close": 1498.0, "vol": 1000.0, "amount": 151234.0},
+            ]
+        ),
+        source="tushare", currency="CNY", vol_unit="手", amount_unit="千元",
+    )
+
+    etf = client.get("/api/data/daily", params={"market": "CN_A", "symbol": "513100.SH"}).json()["data"]
+    assert (etf["asset_type"], etf["price_digits"]) == ("ETF", 3)
+    assert etf["items"][0]["close"] == 1.246 and etf["items"][0]["open"] == 1.234  # 不舍入
+
+    stock = client.get("/api/data/daily", params={"market": "CN_A", "symbol": "600519.SH"}).json()["data"]
+    assert (stock["asset_type"], stock["price_digits"]) == ("STOCK", 2)
+
+    unknown = client.get("/api/data/daily", params={"market": "CN_A", "symbol": "000001.SZ"}).json()["data"]
+    assert (unknown["asset_type"], unknown["price_digits"]) == (None, 2)

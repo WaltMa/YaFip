@@ -232,7 +232,9 @@ class AkshareSource(DataSource):
         return result
 
     # -- 复权因子（HK/US：无，NONE/1.0 由 fetcher 写占位） ------------------
-    def get_adj_factor(self, market: str, trade_date: str) -> pd.DataFrame:
+    def get_adj_factor(
+        self, market: str, trade_date: str, symbols: list[str] | None = None
+    ) -> pd.DataFrame:
         return pd.DataFrame(columns=["ts_code", "trade_date", "adj_factor"])
 
     # -- 市值（HK/US：无接口，返回空） --------------------------------------

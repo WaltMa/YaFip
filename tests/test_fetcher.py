@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections import Counter
+
 import pandas as pd
 import pytest
 
@@ -140,10 +142,10 @@ def test_empty_adj_keeps_daily_but_failed(tmp_path, monkeypatch):
     source = fetcher.source
     real_adj = source.get_adj_factor
 
-    def empty_adj_for_0103(market, trade_date):
+    def empty_adj_for_0103(market, trade_date, symbols=None):
         if trade_date == "2025-01-03":
             return pd.DataFrame(columns=ADJ_COLUMNS)  # 因子晚于日 K 发布
-        return real_adj(market, trade_date)
+        return real_adj(market, trade_date, symbols=symbols)
 
     monkeypatch.setattr(source, "get_adj_factor", empty_adj_for_0103)
     first = fetcher.run(FakeContext("t1"), {"market": MARKET, "mode": "incremental", "end": "2025-01-06"})
@@ -216,9 +218,9 @@ def test_reuse_does_not_refetch_applied_days(tmp_path, monkeypatch):
         calls["daily"] += 1
         return real_daily(market, trade_date, symbols=symbols)
 
-    def counted_adj(market, trade_date):
+    def counted_adj(market, trade_date, symbols=None):
         calls["adj"] += 1
-        return real_adj(market, trade_date)
+        return real_adj(market, trade_date, symbols=symbols)
 
     monkeypatch.setattr(source, "get_daily", counted_daily)
     monkeypatch.setattr(source, "get_adj_factor", counted_adj)
@@ -250,9 +252,9 @@ def test_killed_run_reuses_validated_files(tmp_path, monkeypatch):
         calls["daily"] += 1
         return real_daily(m, trade_date, symbols=symbols)
 
-    def counted_adj(m, trade_date):
+    def counted_adj(m, trade_date, symbols=None):
         calls["adj"] += 1
-        return real_adj(m, trade_date)
+        return real_adj(m, trade_date, symbols=symbols)
 
     monkeypatch.setattr(source, "get_daily", counted_daily)
     monkeypatch.setattr(source, "get_adj_factor", counted_adj)
@@ -982,7 +984,7 @@ def test_incremental_fails_when_calendar_hole_cannot_be_filled(tmp_path):
                 columns=DAILY_COLUMNS,
             )
 
-        def get_adj_factor(self, market, trade_date):
+        def get_adj_factor(self, market, trade_date, symbols=None):
             return pd.DataFrame(
                 [{"ts_code": code, "trade_date": trade_date, "adj_factor": 1.0} for code in self.STOCKS]
             )
@@ -1374,3 +1376,410 @@ def test_chunked_commit_survives_commit_failure_midway(tmp_path, monkeypatch):
     assert repo.bar_count() == 9
     assert repo.adj_count() == 9
     assert repo.sync_state_watermark(MARKET) == "2025-01-06"
+
+
+def test_symbol_centric_multiple_chunks_do_not_overwrite_units(tmp_path):
+    """每个标的批写进独立的 batch 目录。
+
+    单元文件路径 = batch 目录/日期/kind：多个标的批共用同一 batch 时，后一批会覆盖前一批
+    同日的单元文件（窗口不足一个提交段时不会触发 batch 轮换），前几批标的的数据静默丢失，
+    而任务照常成功、水位照常推进。
+    """
+    db = make_db(tmp_path)
+    config = ConfigService(db)
+    repo = Repository(db)
+    audit = AuditService(db)
+
+    class ManyStocks(FakeWindowSource):
+        STOCKS = [f"{index:06d}.SZ" for index in range(60)]  # 2 个标的批（50 + 10）
+
+        def get_daily_window(self, market, symbols, start, end):
+            # 忠实于「按批取数」：每批只返回该批标的的行
+            frame = super().get_daily_window(market, symbols, start, end)
+            return frame[frame["ts_code"].isin(set(symbols))].reset_index(drop=True)
+
+    source = ManyStocks()
+    whitelist = WhitelistService(db, repo, config, audit)
+    for code in ManyStocks.STOCKS:
+        whitelist.add_member(MARKET, code)
+    seed_calendar(db, MARKET, FakeSource.OPEN_DATES)
+    fetcher = Fetcher(db, repo, config, source, whitelist, StagingStore(tmp_path, db, repo))
+
+    result = fetcher.run(
+        FakeContext("task-win-many"),
+        {"market": MARKET, "mode": "incremental", "end": "2025-01-06"},
+    )
+    assert result["dates_failed"] == 0
+    assert len(source.window_calls) == 2
+    assert repo.bar_count() == 180  # 60 只 × 3 天：两批的数据都必须落库
+    assert repo.adj_count() == 180
+    first_batch = repo.db.query(
+        "SELECT COUNT(DISTINCT symbol) AS n FROM bar_daily WHERE symbol < '000050.SZ'"
+    )[0]["n"]
+    assert first_batch == 50
+
+
+# ======================================================================
+# ETF：股票与 ETF 混编的按日路径 / ETF 历史回填的按标的路径（I-26）
+# ======================================================================
+class FakeEtfSource(FakeSource):
+    """date 源 + ETF 能力（形态同 tushare）：按 instrument.asset_type 分流到两套接口，
+    支持按标的窗口取行情与因子。
+
+    接口契约与 TushareSource 一致：指定了标的时，被请求的任一接口返回空即抛错。
+    """
+
+    name = "fake-tushare"
+    fetch_unit = "date"
+    OPEN_DATES = ["2024-12-30", "2024-12-31", "2025-01-02", "2025-01-03", "2025-01-06"]
+    ETFS = ["513100.SH", "510880.SH"]
+
+    def __init__(self):
+        super().__init__()
+        self.types: dict[str, str] = {}       # symbol → asset_type（真实源读 repo.asset_types）
+        self.list_date: dict[str, str] = {}   # symbol → 上市日（真实源读 repo.instrument_list_dates）
+        self.calls: list[tuple[str, dict]] = []
+        self.window_calls: list[tuple[str, tuple[str, ...], str, str]] = []
+        self.fail: dict[tuple[str, str], str] = {}    # (接口, 标的) → 失败原因（窗口路径）
+        self.empty_on: dict[str, set[str]] = {}       # 接口 → {日期}：按日返回空
+
+    def _split(self, symbols):
+        etfs = sorted(code for code in symbols if self.types.get(code) == "ETF")
+        stocks = sorted(code for code in symbols if self.types.get(code) != "ETF")
+        return stocks, etfs
+
+    @staticmethod
+    def _row(api, code, day):
+        if api in ("adj_factor", "fund_adj"):
+            return {"ts_code": code, "trade_date": day, "adj_factor": 1.0}
+        price = 1.234 if api == "fund_daily" else 10.0  # ETF 价格 3 位小数
+        return {
+            "ts_code": code, "trade_date": day, "open": price, "high": price + 0.1,
+            "low": price - 0.1, "close": price, "pre_close": price,
+            "vol": 1000.0, "amount": price * 100.0,
+        }
+
+    def _by_date(self, trade_date, symbols, stock_api, etf_api, columns):
+        if trade_date not in self.OPEN_DATES:
+            return pd.DataFrame(columns=columns)
+        stocks, etfs = self._split(symbols or self.STOCKS)
+        rows = []
+        for codes, api in ((stocks, stock_api), (etfs, etf_api)):
+            if not codes:
+                continue
+            self.calls.append((api, {"trade_date": trade_date}))
+            if trade_date in self.empty_on.get(api, set()):
+                raise DataSourceError(f"fake 接口 {api} 返回空结果（{trade_date}）")
+            known = set(self.STOCKS) | set(self.types)
+            rows += [self._row(api, code, trade_date) for code in codes if code in known]
+        return pd.DataFrame(rows, columns=columns)
+
+    def get_daily(self, market, trade_date, symbols=None):
+        return self._by_date(trade_date, symbols, "daily", "fund_daily", DAILY_COLUMNS)
+
+    def get_adj_factor(self, market, trade_date, symbols=None):
+        return self._by_date(trade_date, symbols, "adj_factor", "fund_adj", ADJ_COLUMNS)
+
+    def _window(self, api, symbols, start, end, columns):
+        self.window_calls.append((api, tuple(sorted(symbols)), start, end))
+        frames, failed = [], []
+        for code in sorted(symbols):
+            if (api, code) in self.fail:
+                failed.append({"symbol": code, "error": self.fail[(api, code)]})
+                continue
+            first = max(start, self.list_date.get(code, start))
+            rows = [self._row(api, code, day) for day in self.OPEN_DATES if first <= day <= end]
+            if rows:
+                frames.append(pd.DataFrame(rows, columns=columns))
+        result = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=columns)
+        result.attrs["failed_symbols"] = failed
+        return result
+
+    def get_daily_window(self, market, symbols, start, end):
+        return self._window("fund_daily", symbols, start, end, DAILY_COLUMNS)
+
+    def get_adj_window(self, market, symbols, start, end):
+        return self._window("fund_adj", symbols, start, end, ADJ_COLUMNS)
+
+
+def build_etf(tmp_path):
+    db = make_db(tmp_path)
+    config = ConfigService(db)
+    repo = Repository(db)
+    audit = AuditService(db)
+    source = FakeEtfSource()
+    whitelist = WhitelistService(db, repo, config, audit)
+    seed_calendar(db, MARKET, FakeEtfSource.OPEN_DATES)
+    fetcher = Fetcher(db, repo, config, source, whitelist, StagingStore(tmp_path, db, repo))
+
+    def seed(rows):
+        """rows: (symbol, asset_type, list_date)。写 instrument，并让假源知道（真实源读 repo）。"""
+        repo.upsert_instrument(
+            MARKET,
+            [
+                {"symbol": symbol, "name": symbol, "asset_type": kind, "list_date": listed}
+                for symbol, kind, listed in rows
+            ],
+            source="test",
+        )
+        source.types.update({symbol: kind for symbol, kind, _listed in rows})
+        source.list_date.update({symbol: listed for symbol, _kind, listed in rows if listed})
+
+    return db, config, repo, whitelist, fetcher, source, seed
+
+
+def _add_stocks(whitelist):
+    for code in FakeSource.STOCKS:
+        whitelist.add_member(MARKET, code)
+
+
+def test_mixed_incremental_requests_both_interfaces_and_merges(tmp_path):
+    """股票 + ETF 混编的增量：每天请求 4 个接口后合并，入库/水位语义不变。"""
+    db, config, repo, whitelist, fetcher, source, seed = build_etf(tmp_path)
+    seed([("513100.SH", "ETF", "2024-12-30"), ("510880.SH", "ETF", "2024-12-30")])
+    for code in FakeEtfSource.ETFS:
+        repo.upsert_member(MARKET, code, reason="测试")
+    _add_stocks(whitelist)
+
+    result = fetcher.run(FakeContext("t-mixed"), {"market": MARKET, "mode": "incremental", "end": "2025-01-06"})
+    assert (result["dates_done"], result["dates_failed"]) == (5, 0)
+    assert Counter(api for api, _kw in source.calls) == {
+        "daily": 5, "adj_factor": 5, "fund_daily": 5, "fund_adj": 5,
+    }
+    assert source.window_calls == []
+    assert (repo.bar_count(), repo.adj_count()) == (25, 25)  # (3 股票 + 2 ETF) × 5 天
+    assert repo.sync_state_watermark(MARKET) == "2025-01-06"
+    # ETF 价格原样入库（3 位小数不舍入）
+    rows = repo.daily_query(MARKET, "513100.SH", "2025-01-02", "2025-01-02")
+    assert rows[0]["close"] == 1.234
+
+
+def test_stock_only_whitelist_never_requests_fund_interfaces(tmp_path):
+    db, config, repo, whitelist, fetcher, source, seed = build_etf(tmp_path)
+    seed([("600519.SH", "STOCK", "2001-08-27")])
+    _add_stocks(whitelist)
+    fetcher.run(FakeContext("t-stock-only"), {"market": MARKET, "mode": "incremental", "end": "2025-01-06"})
+    assert sorted(set(api for api, _kw in source.calls)) == ["adj_factor", "daily"]
+
+
+def test_mixed_day_fails_when_etf_interface_empty(tmp_path):
+    """ETF 行情晚于股票发布：当日不能只入库股票（否则 ETF 当天永久缺口），整日回退、水位不推进。"""
+    db, config, repo, whitelist, fetcher, source, seed = build_etf(tmp_path)
+    seed([("513100.SH", "ETF", "2024-12-30")])
+    repo.upsert_member(MARKET, "513100.SH")
+    _add_stocks(whitelist)
+    source.empty_on["fund_daily"] = {"2025-01-03"}
+
+    result = fetcher.run(FakeContext("t-mixed-empty"), {"market": MARKET, "mode": "incremental", "end": "2025-01-06"})
+    assert (result["dates_done"], result["dates_failed"]) == (4, 1)
+    assert result["failed_units"][0]["trade_date"] == "2025-01-03"
+    assert "fund_daily" in result["failed_units"][0]["error"]
+    assert repo.bar_count() == 16  # 当日股票行情也没有入库
+    assert repo.sync_state_watermark(MARKET) is None
+
+    # 重跑：已落库的 4 天复用，只重抓失败日
+    source.empty_on.clear()
+    second = fetcher.run(FakeContext("t-mixed-empty-2"), {"market": MARKET, "mode": "incremental", "end": "2025-01-06"})
+    assert (second["dates_reused"], second["dates_done"], second["dates_failed"]) == (4, 1, 0)
+    assert (repo.bar_count(), repo.adj_count()) == (20, 20)
+    assert repo.sync_state_watermark(MARKET) == "2025-01-06"
+
+
+def test_mixed_day_rolls_back_when_etf_factor_empty(tmp_path):
+    """ETF 因子为空：与股票因子为空同样处理——已写的当日行情回退，不留没有因子的日 K。"""
+    db, config, repo, whitelist, fetcher, source, seed = build_etf(tmp_path)
+    seed([("513100.SH", "ETF", "2024-12-30")])
+    repo.upsert_member(MARKET, "513100.SH")
+    _add_stocks(whitelist)
+    source.empty_on["fund_adj"] = {"2025-01-03"}
+
+    result = fetcher.run(FakeContext("t-mixed-adj"), {"market": MARKET, "mode": "incremental", "end": "2025-01-06"})
+    assert (result["dates_done"], result["dates_failed"]) == (4, 1)
+    assert "fund_adj" in result["failed_units"][0]["error"]
+    assert (repo.bar_count(), repo.adj_count()) == (16, 16)
+    assert repo.daily_query(MARKET, "600519.SH", "2025-01-03", "2025-01-03") == []
+
+
+def test_range_with_stock_and_etf_mixed_stays_on_date_path(tmp_path):
+    """股票与 ETF 混编的指定同步仍走逐日请求（按标的取数只给全 ETF 的回填用）。"""
+    db, config, repo, whitelist, fetcher, source, seed = build_etf(tmp_path)
+    seed([("513100.SH", "ETF", "2025-01-02"), ("600519.SH", "STOCK", "2001-08-27")])
+    result = fetcher.run(
+        FakeContext("t-mixed-range"),
+        {"market": MARKET, "mode": "range", "start": "2025-01-02", "end": "2025-01-03",
+         "symbols": ["600519.SH", "513100.SH"]},
+    )
+    assert (result["dates_done"], result["dates_failed"]) == (2, 0)
+    assert source.window_calls == []
+    assert [api for api, _kw in source.calls] == ["daily", "fund_daily", "adj_factor", "fund_adj"] * 2
+    assert repo.bar_count() == 4
+
+
+def test_range_with_symbol_missing_from_metadata_warns_and_uses_date_path(tmp_path):
+    db, config, repo, whitelist, fetcher, source, seed = build_etf(tmp_path)
+    seed([("513100.SH", "ETF", "2025-01-02")])
+    ctx = FakeContext("t-unknown")
+    result = fetcher.run(
+        ctx,
+        {"market": MARKET, "mode": "range", "start": "2025-01-02", "end": "2025-01-03",
+         "symbols": ["513100.SH", "159999.SZ"]},
+    )
+    assert source.window_calls == []
+    assert [api for api, _kw in source.calls] == ["daily", "fund_daily", "adj_factor", "fund_adj"] * 2
+    assert repo.bar_count() == 2  # 只有 ETF：未知标的源侧没有记录
+    assert any(
+        level == "WARN" and "159999.SZ" in message and "不在元数据中" in message
+        for level, message in ctx.logs
+    )
+
+
+ETF_RANGE = {
+    "market": MARKET, "mode": "range", "start": "2024-12-30", "end": "2025-01-06",
+    "symbols": ["513100.SH", "510880.SH"],
+}
+
+
+def test_etf_backfill_uses_window_path_and_narrows_start(tmp_path):
+    """全 ETF 的指定同步走按标的取数：行情与因子都取窗口，不发任何逐日全市场请求；
+    上市前的交易日不属于回填范围。"""
+    db, config, repo, whitelist, fetcher, source, seed = build_etf(tmp_path)
+    seed([("513100.SH", "ETF", "2025-01-02"), ("510880.SH", "ETF", "2025-01-03")])
+    ctx = FakeContext("t-etf-range")
+
+    result = fetcher.run(ctx, ETF_RANGE)
+
+    assert (result["dates_done"], result["dates_failed"]) == (3, 0)
+    assert source.window_calls == [
+        ("fund_daily", ("510880.SH", "513100.SH"), "2025-01-02", "2025-01-06"),
+        ("fund_adj", ("510880.SH", "513100.SH"), "2025-01-02", "2025-01-06"),
+    ]
+    assert source.calls == []
+    assert (repo.bar_count(), repo.adj_count()) == (5, 5)  # 513100 × 3 天 + 510880 × 2 天
+    assert repo.sync_state_watermark(MARKET) is None  # range 不动水位
+    assert any("收窄回填起点：2024-12-30 → 2025-01-02" in message for _level, message in ctx.logs)
+    rows = repo.daily_query(MARKET, "513100.SH", "2025-01-02", "2025-01-02")
+    assert rows[0]["close"] == 1.234
+
+
+def test_etf_backfill_drops_symbols_failed_in_window(tmp_path):
+    """行情取数失败的标的：不落任何行（半截历史入库后缺口会永久化），其余标的照常；
+    有效起点按成功标的再收窄，失败标的上市日附近的空日不算失败。"""
+    db, config, repo, whitelist, fetcher, source, seed = build_etf(tmp_path)
+    seed([("513100.SH", "ETF", "2025-01-02"), ("510880.SH", "ETF", "2025-01-03")])
+    source.fail[("fund_daily", "513100.SH")] = "模拟取数失败"
+
+    result = fetcher.run(FakeContext("t-etf-fail-daily"), ETF_RANGE)
+
+    assert result["failed_symbols"] == [{"symbol": "513100.SH", "error": "模拟取数失败"}]
+    assert (result["dates_done"], result["dates_failed"]) == (2, 0)
+    assert (repo.bar_count(), repo.adj_count()) == (2, 2)  # 只有 510880（01-03、01-06）
+
+
+def test_etf_backfill_drops_daily_rows_when_factor_fails(tmp_path):
+    """因子取数失败的标的：行情也不能入库（没有因子的日 K 前复权会出错）。"""
+    db, config, repo, whitelist, fetcher, source, seed = build_etf(tmp_path)
+    seed([("513100.SH", "ETF", "2025-01-02"), ("510880.SH", "ETF", "2025-01-03")])
+    source.fail[("fund_adj", "513100.SH")] = "因子接口超时"
+
+    result = fetcher.run(FakeContext("t-etf-fail-adj"), ETF_RANGE)
+
+    assert result["failed_symbols"] == [{"symbol": "513100.SH", "error": "因子接口超时"}]
+    assert (repo.bar_count(), repo.adj_count()) == (2, 2)
+    assert [(api, symbols) for api, symbols, _s, _e in source.window_calls] == [
+        ("fund_daily", ("510880.SH", "513100.SH")), ("fund_adj", ("510880.SH", "513100.SH")),
+    ]
+
+
+def test_etf_backfill_requests_factors_only_for_symbols_with_daily_rows(tmp_path):
+    """行情取数失败的标的不再请求它的因子。"""
+    db, config, repo, whitelist, fetcher, source, seed = build_etf(tmp_path)
+    seed([("513100.SH", "ETF", "2025-01-02"), ("510880.SH", "ETF", "2025-01-03")])
+    source.fail[("fund_daily", "513100.SH")] = "行情接口超时"
+    source.fail[("fund_adj", "510880.SH")] = "因子接口超时"
+
+    result = fetcher.run(FakeContext("t-etf-fail-both"), ETF_RANGE)
+
+    assert sorted((f["symbol"], f["error"]) for f in result["failed_symbols"]) == [
+        ("510880.SH", "因子接口超时"), ("513100.SH", "行情接口超时"),
+    ]
+    assert [(api, symbols) for api, symbols, _s, _e in source.window_calls] == [
+        ("fund_daily", ("510880.SH", "513100.SH")), ("fund_adj", ("510880.SH",)),
+    ]
+    assert (repo.bar_count(), repo.adj_count()) == (0, 0)
+
+
+def test_etf_backfill_all_symbols_failed_fails_each_date(tmp_path):
+    db, config, repo, whitelist, fetcher, source, seed = build_etf(tmp_path)
+    seed([("513100.SH", "ETF", "2025-01-02"), ("510880.SH", "ETF", "2025-01-03")])
+    source.fail[("fund_daily", "513100.SH")] = "失败 A"
+    source.fail[("fund_daily", "510880.SH")] = "失败 B"
+
+    result = fetcher.run(FakeContext("t-etf-all-fail"), ETF_RANGE)
+
+    assert (result["dates_done"], result["dates_failed"]) == (0, 3)
+    assert sorted(f["symbol"] for f in result["failed_symbols"]) == ["510880.SH", "513100.SH"]
+    assert repo.bar_count() == 0
+    assert [api for api, _symbols, _s, _e in source.window_calls] == ["fund_daily"]  # 行情全失败不再取因子
+
+
+def test_etf_backfill_multiple_chunks_store_every_chunk(tmp_path):
+    """超过一批（50 只）时每个标的批写进独立 batch 目录，两批的数据都落库。"""
+    db, config, repo, whitelist, fetcher, source, seed = build_etf(tmp_path)
+    many = [f"510{index:03d}.SH" for index in range(55)]
+    seed([(code, "ETF", "2025-01-02") for code in many])
+
+    result = fetcher.run(
+        FakeContext("t-etf-many"),
+        {"market": MARKET, "mode": "range", "start": "2025-01-02", "end": "2025-01-06", "symbols": many},
+    )
+
+    assert (result["dates_done"], result["dates_failed"]) == (6, 0)  # 2 批 × 3 天
+    assert (repo.bar_count(), repo.adj_count()) == (165, 165)
+    assert [(api, len(symbols)) for api, symbols, _s, _e in source.window_calls] == [
+        ("fund_daily", 50), ("fund_adj", 50), ("fund_daily", 5), ("fund_adj", 5),
+    ]
+
+
+def test_window_path_rotates_batch_with_commit_chunks(tmp_path, monkeypatch):
+    """按标的取数的路径同样分段：每累积 CHUNK_COMMIT_UNITS 个单元就换一个 batch 目录。
+
+    回归：标的批的目录名若只在批开头算一次，单个标的批的上万单元会全部堆进同一个 batch 目录，
+    每写一个单元都要重写一遍越来越大的 manifest（O(N²)）——39 只 ETF 回填 22 年历史要半小时以上。
+    """
+    import json as _json
+
+    import yafip.data.fetcher as fetcher_mod
+
+    db = make_db(tmp_path)
+    config = ConfigService(db)
+    repo = Repository(db)
+    audit = AuditService(db)
+
+    days = [stamp.isoformat()[:10] for stamp in pd.date_range("2024-01-02", periods=6, freq="D")]
+
+    class SixDays(FakeWindowSource):
+        OPEN_DATES = days
+
+    source = SixDays()
+    whitelist = WhitelistService(db, repo, config, audit)
+    whitelist.add_member(MARKET, "600519.SH")
+    seed_calendar(db, MARKET, days)
+    fetcher = Fetcher(db, repo, config, source, whitelist, StagingStore(tmp_path, db, repo))
+    monkeypatch.setattr(fetcher_mod, "CHUNK_COMMIT_UNITS", 4)
+
+    result = fetcher.run(
+        FakeContext("task-win-chunks"), {"market": MARKET, "mode": "incremental", "end": days[-1]}
+    )
+
+    assert (result["dates_done"], result["dates_failed"]) == (6, 0)
+    assert (repo.bar_count(), repo.adj_count()) == (6, 6)
+    assert result["units_committed"] == 12
+    # 6 天 × 2 单元 = 12 单元 → 每 4 个单元一段，共 3 段：3 个 batch 目录，每个只装 4 个单元
+    batches = [row["batch_id"] for row in db.query("SELECT batch_id FROM staging_batch ORDER BY batch_id")]
+    assert len(batches) == 3, batches
+    assert all("-w00" in batch_id for batch_id in batches), "目录名应带标的批序号"
+    for batch_id in batches:
+        manifest = _json.loads(
+            (tmp_path / "data" / "staging" / "bars" / MARKET / batch_id / "manifest.json").read_text(encoding="utf-8")
+        )
+        assert len(manifest["units"]) == 4, (batch_id, len(manifest["units"]))

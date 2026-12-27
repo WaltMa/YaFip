@@ -139,3 +139,15 @@ def test_infer_exchange():
     assert infer_exchange(MARKET_US, "AAPL") is None
     with pytest.raises(MarketError):
         infer_exchange("JP", "7203.T")
+
+
+def test_price_digits_by_asset_type():
+    """价格显示小数位：ETF 3 位（如 1.234），其余 2 位。只影响展示，数值本身不舍入。"""
+    from yafip.data.market import price_digits
+
+    assert price_digits("ETF") == 3
+    assert price_digits("etf") == 3
+    assert price_digits("STOCK") == 2
+    assert price_digits("INDEX") == 2
+    assert price_digits(None) == 2
+    assert price_digits("") == 2

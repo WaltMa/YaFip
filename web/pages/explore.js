@@ -21,6 +21,8 @@
     const [rows, setRows] = React.useState([]);
     const [loading, setLoading] = React.useState(false);
     const [truncated, setTruncated] = React.useState(false);
+    // 价格显示小数位：接口响应随带 price_digits（ETF 为 3，如 1.234），缺省 2 位
+    const [priceDigits, setPriceDigits] = React.useState(2);
     const canAdj = market === "CN_A";
     const units = MARKET_UNITS[market] || MARKET_UNITS.CN_A;
 
@@ -40,7 +42,7 @@
         );
         setOptions(
           (data.items || []).map(function (item) {
-            return { value: item.symbol, label: item.market + " " + item.symbol + " " + (item.name || "") };
+            return { value: item.symbol, label: Y.fmt.instrumentLabel(item) };
           })
         );
       } catch (error) {
@@ -71,6 +73,7 @@
           .then(function (data) {
             setRows(data.items || []);
             setTruncated(!!data.has_more);
+            setPriceDigits(Y.fmt.priceDigits(data));
           })
           .catch(Y.notifyError)
           .finally(function () {
@@ -80,7 +83,12 @@
       [market, tsCode, range, priceType]
     );
 
+    // 价格与涨跌显示位数随标的类型：ETF 3 位小数（1.234 / +0.012），股票仍 2 位；涨跌幅固定 2 位
     function num(value) {
+      if (value === null || value === undefined) return "-";
+      return Number(value).toFixed(priceDigits);
+    }
+    function pct(value) {
       if (value === null || value === undefined) return "-";
       return Number(value).toFixed(2);
     }
@@ -93,7 +101,7 @@
       { title: "收", dataIndex: "close", render: num },
       { title: "前收", dataIndex: "pre_close", render: num },
       { title: "涨跌", dataIndex: "change", render: num },
-      { title: "涨跌幅%", dataIndex: "pct_chg", render: num },
+      { title: "涨跌幅%", dataIndex: "pct_chg", render: pct },
       { title: "成交量(" + units.vol + ")", dataIndex: "vol", render: Y.fmt.num },
       { title: "成交额(" + units.amount + ")", dataIndex: "amount", render: Y.fmt.num },
       { title: "复权因子", dataIndex: "adj_factor", render: (v) => (v === null || v === undefined ? "-" : Number(v).toFixed(4)) },
@@ -181,7 +189,7 @@
                 pagination=${{ pageSize: 50, showSizeChanger: true }}
                 scroll=${{ x: 1100 }}
               />`
-            : html`<${Y.EmptyNote}>请选择一只股票<//>`}
+            : html`<${Y.EmptyNote}>请选择一只标的（股票或 ETF）<//>`}
         <//>
       </div>
     `;

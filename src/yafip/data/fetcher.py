@@ -173,18 +173,33 @@ class Fetcher:
             batch_id = f"{ctx.task_id}-c{chunk_no:02d}"
 
         symbol_centric = getattr(self.source, "fetch_unit", "date") == "symbol"
-        if symbol_centric:
-            # symbol-centric 源（akshare/Sina）：按标的分批拉窗口数据一次，
-            # 内存中按日切分后走与 date 源相同的写单元/校验路径。
+        # ETF 历史回填：date 源（tushare）在 range + 显式指定且全为 ETF 时也走按标的取数
+        etf_backfill = (
+            mode == "range" and bool(explicit) and not symbol_centric
+            and self._use_etf_backfill(ctx, market, codes)
+        )
+        if symbol_centric or etf_backfill:
+            # 按标的取数（symbol-centric 源恒走；tushare 的 ETF 回填按上面条件走）：
+            # 按标的分批拉窗口数据一次，内存中按日切分后走与 date 源相同的写单元/校验路径。
             # 请求数从「窗口天数 × 标的数」降为「标的数」。
             any_window_rows = False
+            # 各标的批回填范围的起点（ETF 回填按上市日收窄；全部落空的分支按它计失败日）
+            scope_starts: list[str] = []
             # fetch_dates 为空（全部日期待复用提交）时不发窗口请求：复用提交不需要新数据
             code_chunks = range(0, len(sorted(codes)), SYMBOL_WINDOW_BATCH) if fetch_dates else range(0)
             for offset in code_chunks:
                 ctx.checkpoint()
                 chunk = sorted(codes)[offset : offset + SYMBOL_WINDOW_BATCH]
-                window_daily = self.source.get_daily_window(market, chunk, start, end)
-                chunk_failed = list((window_daily.attrs or {}).get("failed_symbols") or [])
+                if etf_backfill:
+                    window_daily, adj_by_date, chunk_failed, chunk_start = self._etf_window(
+                        ctx, market, chunk, start, end
+                    )
+                    scope_starts.append(chunk_start)
+                else:
+                    window_daily = self.source.get_daily_window(market, chunk, start, end)
+                    adj_by_date, chunk_start = None, start
+                    scope_starts.append(chunk_start)
+                    chunk_failed = list((window_daily.attrs or {}).get("failed_symbols") or [])
                 for f in chunk_failed:
                     total_symbol_failed[f["symbol"]] = f["error"]
                 if chunk_failed:
@@ -199,7 +214,8 @@ class Fetcher:
                 by_date: dict[str, pd.DataFrame] = {}
                 for day, group in window_daily.groupby("trade_date"):
                     by_date[str(day)] = group
-                for trade_date in fetch_dates:
+                # ETF 回填只处理上市以后的交易日：上市前的日子不属于本次回填范围，不计失败
+                for trade_date in (day for day in fetch_dates if day >= chunk_start):
                     daily = by_date.get(trade_date)
                     if daily is None or daily.empty:
                         # 该日批内无任何数据：与 date 源的空结果一致按失败处理
@@ -209,9 +225,15 @@ class Fetcher:
                                 {"trade_date": trade_date, "error": "窗口数据中无该交易日（未发布或源缺失）"}
                             )
                         continue
+                    # 单元文件路径 = batch 目录/日期/kind。目录名 = 当前提交段的 batch_id + 标的批序号：
+                    # - 每个单元都重新取 batch_id，跟着 _flush_if_full 轮换，单批 manifest 规模才会被封顶
+                    #   （在批开头算一次的话，上万单元会堆进同一目录，每写一个单元都重写整份 manifest）；
+                    # - 带标的批序号，多个标的批才不会覆盖彼此同日的单元文件（窗口不足一个提交段时
+                    #   batch 不轮换，否则前几批标的的数据会静默丢失而任务照常成功）。
+                    chunk_batch_id = f"{batch_id}-w{offset // SYMBOL_WINDOW_BATCH:02d}"
                     outcome, unit_list, n_daily, n_adj, n_filtered, error, _ = self._write_and_validate_unit(
-                        ctx, market, trade_date, codes, batch_id, task_type, executor_name,
-                        daily, None, chunk_failed,
+                        ctx, market, trade_date, codes, chunk_batch_id, task_type, executor_name,
+                        daily, None, chunk_failed, adj_by_date=adj_by_date,
                     )
                     if outcome == "done":
                         done += 1
@@ -232,9 +254,12 @@ class Fetcher:
                             f"完成 {done} / 失败 {failed}",
                         )
             if not any_window_rows and fetch_dates:
-                # 全部标的失败/源不可用：与 date 源语义对齐——每天判失败，
+                # 全部标的失败/源不可用：与 date 源语义对齐——回填范围内的每天判失败，
                 # 不推水位（否则空窗口成功会越过未抓取区间）
-                for trade_date in fetch_dates:
+                for trade_date in (
+                    day for day in fetch_dates
+                    if any(day >= scope for scope in scope_starts)
+                ):
                     failed += 1
                     if len(failed_units) < MAX_FAILED_DETAIL:
                         failed_units.append(
@@ -480,6 +505,67 @@ class Fetcher:
         return start, end, self.repo.open_dates(market, start, latest)
 
     # ======================================================================
+    # ETF 历史回填（range + 显式指定且全为 ETF）
+    # ======================================================================
+    def _use_etf_backfill(self, ctx, market: str, codes: set[str]) -> bool:
+        """指定标的是否全为元数据里的 ETF（I-26：只认 instrument.asset_type，不看代码前缀）。
+
+        不满足就走逐日请求：13 年历史要六千多次，按标的取只要一百多次。
+        """
+        types = self.repo.asset_types(market, codes)
+        unknown = sorted(code for code in codes if code not in types)
+        if unknown:
+            listed = "、".join(unknown[:5])
+            more = "…" if len(unknown) > 5 else ""
+            ctx.log(
+                "WARN",
+                f"{len(unknown)} 个指定标的不在元数据中（{listed}{more}）："
+                "不会取到它们的行情，请先运行「元数据全量同步」",
+            )
+        return bool(codes) and not unknown and all(value == "ETF" for value in types.values())
+
+    def _etf_window(
+        self, ctx, market: str, chunk: list[str], start: str, end: str
+    ) -> tuple[Any, dict[str, pd.DataFrame] | None, list[dict], str]:
+        """ETF 回填的一个标的批：行情与因子都按标的取窗口，不回落到逐日全市场请求。
+
+        - 请求起点收窄到批内最早上市日，上市前的交易日不属于本次回填范围；
+        - 行情或因子任一失败的标的整体剔除：不落半截历史，也不落没有因子的行情
+          （经 failed_symbols 进任务结果，对该标的重跑即可补齐）；
+        - 有效起点按成功标的再收窄一次：失败标的的上市日之前/之后的空日不算失败。
+        """
+        list_dates = self.repo.instrument_list_dates(market, chunk)
+
+        def earliest(symbols: list[str]) -> str:
+            starts = [list_dates.get(code) or start for code in symbols]
+            return max(start, min(starts)) if starts else start
+
+        window_start = earliest(chunk)
+        if window_start > start:
+            ctx.log("INFO", f"按上市日期收窄回填起点：{start} → {window_start}（{len(chunk)} 只 ETF）")
+        window_daily = self.source.get_daily_window(market, chunk, window_start, end)
+        failed = list((window_daily.attrs or {}).get("failed_symbols") or [])
+        adj_by_date: dict[str, pd.DataFrame] | None = None
+        adj_type, _fallback = resolve_adj_policy(market)
+        if adj_type != "NONE":
+            pending = sorted(set(chunk) - {f["symbol"] for f in failed})
+            window_adj = None
+            if pending:
+                window_adj = self.source.get_adj_window(market, pending, window_start, end)
+                failed += list((window_adj.attrs or {}).get("failed_symbols") or [])
+            bad = {f["symbol"] for f in failed}
+            if bad:
+                # 因子取失败的标的，行情也不能入库：没有因子的日 K 前复权会出错
+                window_daily = window_daily[~window_daily["ts_code"].isin(bad)]
+                if window_adj is not None and not window_adj.empty:
+                    window_adj = window_adj[~window_adj["ts_code"].isin(bad)]
+            if window_adj is not None and not window_adj.empty:
+                adj_by_date = {str(day): group for day, group in window_adj.groupby("trade_date")}
+        good = sorted(set(chunk) - {f["symbol"] for f in failed})
+        chunk_start = earliest(good) if good else window_start
+        return window_daily, adj_by_date, failed, chunk_start
+
+    # ======================================================================
     # 单元
     # ======================================================================
     def _process_unit(
@@ -516,11 +602,14 @@ class Fetcher:
         daily: Any,
         pre_mapped: list | None = None,
         pre_failed: list[dict] | None = None,
+        adj_by_date: dict[str, pd.DataFrame] | None = None,
     ) -> tuple[str, list[tuple[Any, str]], int, int, int, str | None, list[dict]]:
         """写单元 + 校验 + adj（纯本地，无网络 IO）；date/symbol 两条抓取路径共用。
 
         pre_mapped/pre_failed：symbol-centric 路径预先映射过滤/收集的失败清单；
         date 路径传空，由本方法内部完成映射与失败读取。
+        adj_by_date：按标的路径里随行情一起取回、已按日切分的因子（交易日 → 帧）。
+        传了它就不再发按日全市场请求——窗口里没有该日的因子即整日回退。
         """
         # akshare 等源把单标的失败挂在结果 attrs 上（部分成功）；读取后透传到任务结果
         symbol_failed = pre_failed if pre_failed is not None else list(
@@ -600,13 +689,21 @@ class Fetcher:
             adj_df["adj_factor"] = adj_fallback
             adj_present = True
         else:
-            try:
-                adj_df = self.source.get_adj_factor(market, trade_date)
-            except FatalDataSourceError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                _rollback_bars(f"{type(exc).__name__}: {exc}")
-                return "failed", [], 0, 0, n_filtered, f"{type(exc).__name__}: {exc}", []
+            if adj_by_date is not None:
+                adj_df = adj_by_date.get(trade_date)
+                if adj_df is None or adj_df.empty:
+                    _rollback_bars("窗口内无该交易日的复权因子")
+                    return "failed", [], 0, 0, n_filtered, (
+                        f"窗口内无 {trade_date} 的复权因子（行情与因子必须成对入库），整日已回退"
+                    ), []
+            else:
+                try:
+                    adj_df = self.source.get_adj_factor(market, trade_date, symbols=sorted(codes))
+                except FatalDataSourceError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    _rollback_bars(f"{type(exc).__name__}: {exc}")
+                    return "failed", [], 0, 0, n_filtered, f"{type(exc).__name__}: {exc}", []
             adj_mapped, _ = self._map_filter(adj_df, market, codes)
             if adj_df is None or adj_df.empty or adj_mapped is None or adj_mapped.empty:
                 _rollback_bars("adj_factor 返回空结果")

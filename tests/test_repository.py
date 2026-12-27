@@ -187,3 +187,28 @@ def test_overview_stats_and_coverage(tmp_path):
         assert repo.latest_bar_date(MARKET_CN_A) == "2026-02-01"
     finally:
         db.close_all()
+
+
+def test_asset_types_reads_only_instrument_rows(tmp_path):
+    """asset_types：股票/ETF 接口路由与白名单门禁的依据。
+
+    只认 instrument 落库的 asset_type，不按代码前缀推断；不在 instrument 的标的不在返回里。
+    """
+    db = make_db(tmp_path)
+    repo = Repository(db)
+    repo.upsert_instrument(MARKET_CN_A, [
+        {"symbol": "600519.SH", "asset_type": "STOCK"},
+        {"symbol": "513100.SH", "asset_type": "ETF"},
+        {"symbol": "159915.SZ", "asset_type": "STOCK"},  # 代码段像 ETF，但元数据说是股票
+        {"symbol": "000001.SZ", "asset_type": "etf"},    # 大小写归一
+    ], source="tushare")
+    assert repo.asset_types(MARKET_CN_A, ["159915.SZ", "513100.SH", "600519.SH", "000001.SZ", "999999.SZ"]) == {
+        "159915.SZ": "STOCK", "513100.SH": "ETF", "600519.SH": "STOCK", "000001.SZ": "ETF",
+    }
+    assert repo.asset_types(MARKET_CN_A, []) == {}
+    assert repo.asset_types(MARKET_HK, ["513100.SH"]) == {}  # 按市场隔离
+
+    # 超过单个 IN 子句上限（500）时分块查询，结果不丢
+    many = [f"{index:06d}.SZ" for index in range(1200)]
+    repo.upsert_instrument(MARKET_CN_A, [{"symbol": s, "asset_type": "ETF"} for s in many], source="tushare")
+    assert len(repo.asset_types(MARKET_CN_A, many)) == 1200

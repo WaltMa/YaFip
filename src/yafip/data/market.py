@@ -161,3 +161,14 @@ def infer_exchange(market: str, symbol: str) -> str | None:
     if market == MARKET_HK:
         return "SEHK"
     return None
+
+
+# 价格显示小数位：ETF 报价 3 位（如 1.234），其余 2 位。只影响展示——
+# 存储、校验、派生计算与接口返回的数值一律不舍入（I-26）。
+DEFAULT_PRICE_DIGITS = 2
+ETF_PRICE_DIGITS = 3
+
+
+def price_digits(asset_type: str | None) -> int:
+    """价格显示小数位：接口响应随带 price_digits，前端不各自按代码前缀猜。"""
+    return ETF_PRICE_DIGITS if str(asset_type or "").strip().upper() == "ETF" else DEFAULT_PRICE_DIGITS

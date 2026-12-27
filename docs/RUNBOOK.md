@@ -50,7 +50,8 @@ SELECT * FROM whitelist_member WHERE market='CN_A' AND symbol='510300.SH';
 - 日历有空洞 → 直接重跑增量，`_ensure_calendar` 只补缺失段（I-22），无需手工补日历。
 - 个别标的缺段 → 「任务提交」日 K 区间同步（range，显式 symbols，幂等覆盖、不动水位）；或质量页一键补缺。
 - 水位疑似虚高 → **不要手工改 sync_state**；用 range 重抓可疑窗口即可（range 不依赖水位）。
-- 标的根本不在 instrument（如旧库遗留的 ETF）→ 手工入口已拦截（I-23），当前源不覆盖；存量成员请人工移除（记审计）。
+- 标的根本不在 instrument → 先看它是什么：ETF（名称含 ETF 的场内基金）跑一次「元数据全量同步」即可进入名单（§11）；指数 / LOF / REITs 当前源不覆盖，手工入口已拦截（I-23），存量成员请人工移除（记审计）。
+- 新加入白名单的 ETF 没有历史行情 → 增量只从水位往后抓，新成员的过去行情不会自动补。到白名单页「精选ETF」弹窗点「回填历史」，或用日K区间同步填上该代码（§11）。
 
 ## 3. tushare 限频惩罚（被压到 1 次/小时）
 
@@ -89,8 +90,15 @@ SELECT * FROM whitelist_member WHERE market='CN_A' AND symbol='510300.SH';
 | KILLED / FAILED 后重跑 | 断点续传 | 直接重跑；**不要手工删 staging**（validated 复用靠它） |
 | 港美股任务 failed_symbols 有清单 | 单标的接口失败不阻断整日 | 清单内标的用 range 补抓；水位照常推进属设计 |
 | 提交任务报 400「参数 start 必须是 YYYY-MM-DD（补零）」 | 日期口径校验（ensure_iso_date；`2024-1-2`、`20240102` 均不合法） | 改成补零的 `2024-01-02` 再提交；数据查询页的 start/end 同样要求 |
-| 手工新增标的报「当前 A 股抓取仅覆盖股票…ETF/基金/REITs/指数暂不支持」 | 白名单覆盖门禁（I-23），不是 bug | 当前 tushare `daily` 不覆盖这类代码；需先接入对应数据源，勿绕过入口 |
-| FAILED「tushare 接口 … 达到单次 6000 行上限，疑似被截断」 | 防截断保护（I-25）：tushare 单接口 6000 行上限，A 股上市数已逼近 | 属设计保护，勿绕过；若确认非截断（接口上限调整），需改造按代码段分批抓取后再放开 |
+| 手工新增标的报「当前 A 股抓取仅覆盖股票与 ETF…ETF 须先经「元数据全量同步」进入基金名单…LOF/REITs/指数暂不支持」 | 白名单覆盖门禁（I-23），不是 bug | 加的是 ETF（名称含 ETF）→ 先跑「元数据全量同步」再加；LOF/REITs/指数/货币基金当前不收，勿绕过入口 |
+| 报「tushare 接口不可用：…没有接口(fund_daily / fund_adj / fund_basic)访问权限」 | tushare 积分不足：`fund_daily`（ETF 日 K）需 5,000 积分，名单与因子接口需 2,000 积分 | 股票功能不受影响。积分不够时把白名单里的 ETF 移除（否则混编的日K增量每天都会失败），或升级积分后再试 |
+| 日K增量 FAILED「tushare 接口 fund_daily（或 fund_adj）返回空结果…股票与 ETF 必须同时到齐，本次整日失败待重扫」 | 两类接口发布时间不同：股票行情先到、ETF 行情（或因子）还没到（I-26）。只入库先到的一类会让另一类当天永久缺口 | 当日稍晚重跑增量；已成功的日子自动复用，只重抓失败日 |
+| 「精选ETF」弹窗里全部标「未同步元数据」，或顶部提示「元数据里还没有 ETF 名单」 | 还没跑过带 ETF 的元数据同步（或同步失败） | 到「任务提交」跑「元数据全量同步」，成功后重新打开弹窗 |
+| 「精选ETF」导入后提示「无法导入 N 只」 | 这些标的不在元数据里（代码失效/更名）或不是 ETF；结果里逐只列了原因 | 核对代码；精选清单是代码常量（`src/yafip/data/etf_catalog.py`），确已失效的代码改清单并补测试 |
+| ETF 回填任务 FAILED，`failed_symbols` 里有清单 | 这些标的行情或因子取数失败（已整体剔除，没有落半截历史），其余标的的数据已入库 | 看清单里的原因；网络/限频问题解决后对失败标的重新提交日K区间同步（幂等）。报「返回空结果（标的已上市，疑似源缺数据）」= 源缺这一段历史，属数据源问题 |
+| ETF 回填任务最后一天报「窗口数据中无该交易日（未发布或源缺失）」 | 区间截止日写成了当天（行情收盘后才发布） | 把 `end` 改成已收盘的日期重跑；白名单页「回填历史」按钮已自动截止到昨日 |
+| FAILED「tushare 接口 … 达到单次 6000 行上限，疑似被截断」 | 防截断保护（I-25）：tushare 单接口 6000 行上限，A 股上市数已逼近 | 属设计保护，勿绕过；若确认非截断（接口上限调整），需改造按代码段分批抓取后再放开。基金接口的上限另有一套（`fund_basic` 15,000 / `fund_daily` 5,000 / `fund_adj` 2,600，见 `DATA_SOURCES.md` §1.1） |
+| 任务日志 WARN「…按日返回 N 行，达到单次上限（结果可能被截断），改为按 … 只目标标的定向请求」 | 基金接口按日结果触顶，自动切换成按目标标的定向请求（I-26） | 不是故障，数据完整；无需处理 |
 | 浏览器访问页面报 403「非法 Host 头」或「跨站写请求被拒绝（Origin 校验失败）」 | Host/Origin 防护（I-20）——用非 `127.0.0.1`/`localhost` 域名访问，或从第三方页面发请求 | 改用 `http://127.0.0.1:8203`；服务只绑回环，局域网/容器外访问需自行评估，不属项目支持范围 |
 
 ## 7. staging 残留 / manifest 损坏
@@ -124,3 +132,47 @@ SELECT cal_date, is_open FROM trade_calendar WHERE market='CN_A' AND cal_date > 
 - 启动失败：依次看 `logs/yafip.log`、`yafip.console.log`、`start_yafip.log`。
 - 端口占用：`YAFIP_PORT` 环境变量或「系统设置」改端口。
 - `stop`=平滑停止（停收新任务、等运行中结束）；`stop --force`=取消运行中任务尽快退出。被 force 的任务重跑可复用 staging。
+
+## 11. ETF：接入流程与排障
+
+**首次接入（按顺序）**：
+1. 重启服务加载带 ETF 的代码（旧进程不会同步 ETF 名单，白名单页也没有「精选ETF」按钮）；
+2. 「任务提交」→ 元数据全量同步（CN_A）：任务结果的 `etf_rows` 应有上千（约 1,700）；为 0 或报 `fund_basic` 无权限 → 见 §6；
+3. 「白名单管理」→「精选ETF」→ 默认已勾选全部可导入项 →「导入所选」（已在白名单的不可重复勾选；无法导入的逐只列原因）；
+4. 同一弹窗 →「回填历史」：提交一次日K区间同步（逐只取全历史，不改水位），39 只约 160 次请求；
+5. 「任务提交」→ 日K增量同步：把 ETF 的最新交易日与股票一起带上（此后每天自动）；
+6. 「K线分析」→「重建派生数据」→ 打开 513100.SH / 510880.SH 核对。
+
+**日常**：增量自动带上白名单里的全部 ETF，不需要单独任务。手工新加一只 ETF（「新增标的」按代码或名称搜索）后，要再提交一次日K区间同步并填上该代码，补上水位之前的历史。
+
+**全新库可以直接先导入 ETF 再回填股票**：上市前的交易日会自动跳过基金接口（`tushare_source._listed_etfs`，按 `instrument.list_date` 判断），不会出现「fund_daily 返回空结果」的整日失败；ETF 上市后当日起基金接口照常进入成对校验（I-26c）。
+
+**诊断**（只读 SQL）：
+
+```sql
+-- ETF 名单是否已同步（应看到 ETF 上千行）
+SELECT asset_type, COUNT(*) FROM instrument WHERE market='CN_A' GROUP BY asset_type;
+
+-- 白名单里的 ETF 与各自的行情范围（n_rows 为空 = 历史还没回填；last_date 明显早于水位 = 中间有缺口；
+-- first_date 明显晚于 list_date = 加入白名单后没回填过历史，只有增量带来的最近几天）
+SELECT w.symbol, i.name, i.list_date, b.first_date, b.last_date, b.n_rows
+FROM whitelist_member w
+JOIN instrument i ON i.market = w.market AND i.symbol = w.symbol
+LEFT JOIN (SELECT symbol, MIN(trade_date) first_date, MAX(trade_date) last_date, COUNT(*) n_rows
+           FROM bar_daily WHERE market='CN_A' GROUP BY symbol) b ON b.symbol = w.symbol
+WHERE w.market='CN_A' AND i.asset_type='ETF' ORDER BY w.symbol;
+
+-- 行情日与因子日必须成对（应返回 0）；反向多出来的因子行属正常（停牌日有因子无行情）
+SELECT COUNT(*) FROM bar_daily d
+LEFT JOIN bar_adj_factor a ON a.market=d.market AND a.symbol=d.symbol AND a.trade_date=d.trade_date
+WHERE d.market='CN_A' AND a.adj_factor IS NULL;
+
+-- ETF 行情单位应与股票一致（CNY / 手 / 千元）
+SELECT currency, vol_unit, amount_unit, COUNT(*) FROM bar_daily
+WHERE market='CN_A' AND symbol IN (SELECT symbol FROM instrument WHERE market='CN_A' AND asset_type='ETF')
+GROUP BY 1, 2, 3;
+```
+
+**口径提醒**：已上市 ETF 的首个行情日应等于 `fund_basic` 给的上市日（精选 39 只实测全部一致）。上面第二条查询里 `first_date` 晚于 `list_date`，说明这只 ETF 的历史有缺口（或上市初期停牌），对该标的重跑一次日K区间同步即可。刚成立尚未上市的基金 `list_date` 为空，属正常。
+
+**耗时预期**：回填的耗时与「交易日数」成正比，与 ETF 只数关系不大——入库以交易日为原子单元，39 只 ETF 的 22 年历史约 1 万个单元（和当年股票全量回填的单元数相同）。默认节流（单任务 CPU 占空比 10%）下需要一小时上下；想快可在「系统设置」把「单任务 CPU 占空比」与「全局 CPU 预算占比」临时都调到 1.0，约十几分钟，完成后调回。取数本身只要一百多次请求、一分钟左右。

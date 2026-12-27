@@ -22,6 +22,14 @@ DAILY_COLUMNS = [
 ]
 ADJ_COLUMNS = ["ts_code", "trade_date", "adj_factor"]
 MV_COLUMNS = ["ts_code", "trade_date", "total_mv"]
+# 场内 ETF 名单列契约（get_fund_list）：在 BASIC_COLUMNS 之上多两列——
+# asset_type 恒为 "ETF"（源的正向名单，元数据同步不再靠代码前缀推断）；
+# ext_json 为 JSON 字符串，存基金特有字段（None 表示没有）。
+FUND_COLUMNS = [
+    "ts_code", "symbol", "name", "list_date", "delist_date", "list_status",
+    "asset_type", "ext_json",
+]
+ETF_ASSET_TYPE = "ETF"
 
 # §4.2 预留：港美股复权本期只留逻辑，不实现具体数据源折算。
 # 未来由 executor 的 normalize_adj() 钩子决定 adj_type，无因子市场写 NONE / 1.0。
@@ -138,13 +146,22 @@ class DataSource(ABC):
     ) -> pd.DataFrame: ...
 
     @abstractmethod
-    def get_adj_factor(self, market: str, trade_date: str) -> pd.DataFrame: ...
+    def get_adj_factor(
+        self,
+        market: str,
+        trade_date: str,
+        symbols: list[str] | None = None,
+    ) -> pd.DataFrame: ...
 
     @abstractmethod
     def get_daily_basic(self, market: str, trade_date: str) -> pd.DataFrame: ...
 
     @abstractmethod
     def test_connection(self) -> dict: ...
+
+    def get_fund_list(self, market: str) -> pd.DataFrame | None:
+        """场内 ETF 名单（列契约 FUND_COLUMNS）；None = 该源不提供，元数据同步只同步股票。"""
+        return None
 
     def get_daily_window(
         self,
@@ -159,3 +176,17 @@ class DataSource(ABC):
         `df.attrs["failed_symbols"]` 透传（与 get_daily 一致，fetcher 汇总进任务结果）。
         """
         raise NotImplementedError(f"{self.name} 不支持按窗口取数（fetch_unit != symbol）")
+
+    def get_adj_window(
+        self,
+        market: str,
+        symbols: list[str],
+        start: str,
+        end: str,
+    ) -> pd.DataFrame:
+        """按窗口取复权因子（ts_code 契约同 get_adj_factor），与 get_daily_window 配套。
+
+        供「按标的取历史再按日切分」的路径使用：行情走窗口时因子也必须走窗口，
+        否则每个交易日都要回落到一次全市场按日请求。失败标的透传方式同上。
+        """
+        raise NotImplementedError(f"{self.name} 不支持按窗口取复权因子")

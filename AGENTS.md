@@ -30,8 +30,8 @@ src/yafip/
   api/                 # 路由层：routes_{dataquery,datasource,executors,fetch,overview,system,task,whitelist,derived} + deps/responses
   core/                # db.py(线程本地连接+tx) schema.sql(19表权威DDL,user_version=11) task_center.py(状态机+限流+成功回调) audit.py sse.py lifecycle.py cancel_token.py
   data/
-    market.py          # 市场常量/符号规范化/infer_asset_type/infer_exchange
-    base.py            # DataSource 抽象 + 源侧列契约（ts_code…）
+    market.py          # 市场常量/符号规范化/infer_asset_type/infer_exchange/price_digits(价格显示位数)
+    base.py            # DataSource 抽象 + 源侧列契约（ts_code…；FUND_COLUMNS 场内 ETF 名单）
     repository.py      # 读写（含查询时复权 CTE）；行情写只经 staging
     staging.py         # created→validated→applied 状态机 + 校验器 + 单事务提交 + 复用/保留 + 原子manifest/成功后清理
     executors.py       # ExecutorSpec/Registry（扩展点）+ build_default_registry
@@ -40,12 +40,13 @@ src/yafip/
     derived/           # 派生层：adjuster/aggregate(前复权与D/W/M/Q/Y) · indicators/dsl(富途口径指标与受限DSL) · state(指纹/版本) · repository(只读快照+单事务写入) · service(重建编排/取数/导出) · params · definitions
     tasks/             # handler：meta_sync_all/symbols、whitelist_update、bars_incremental/range（handlers.py 装配，按 source 绑定 Fetcher）；derived.py 为 derived.rebuild handler
       policy.py        # 复权策略、市场单位、市场本地收盘判定
-      meta.py          # 元数据同步 handler（validated 单元复用；as_of=最近已收盘交易日，市值空即失败 I-25）
-    fetcher.py         # 水位增量/区间抓取编排（复用三分支）
+      meta.py          # 元数据同步 handler（validated 单元复用；as_of=最近已收盘交易日，市值空即失败 I-25；股票与场内 ETF 写同一个 instrument 单元）
+    fetcher.py         # 水位增量/区间抓取编排（复用三分支；ETF 历史回填走按标的分支）
     calendar.py        # 交易日历补齐：缺失窗口判定/分段抓取/dense 留洞即失败（I-22/I-25；fetcher 与 meta 共用）
-    whitelist.py       # 只进不出 + 读表规则
+    whitelist.py       # 只进不出 + 读表规则 + 精选 ETF 一键导入
+    etf_catalog.py     # 精选 ETF 清单（内置常量：代码/分类/主题，39 只）
     quality.py         # 质量扫描（market 维度）
-    tushare_source.py  # A股源（仅 CN_A；限频/退避）
+    tushare_source.py  # A股源（仅 CN_A；限频/退避）；股票 + 场内 ETF（fund_basic/fund_daily/fund_adj，按 instrument.asset_type 分流）
     akshare_source.py  # 港美股源（Sina 为主；日历由指数日K推导）
     migrations.py      # 最小版本化迁移脚手架
 web/                   # 零构建 UMD 前端（app.js + pages/*.js + vendor/）
@@ -65,7 +66,8 @@ data/                  # 运行时 DB/日志/staging（gitignore 根级锚定 /d
 - 增量水位 `sync_state(market, dataset, scope='WHITELIST')`：整次成功才推进；`bars.range` 任务及 fetcher 内部 `full/repair` mode 永不推进（`full/repair` 当前未暴露为 task_type）；水位与白名单内容解耦。
 - 复用/保留语义见 `docs/INVARIANTS.md` I-01~I-04（VALIDATED 状态必须被使用、复用按 task_type/executor/symbols 隔离、incremental 保留到水位覆盖）。
 - 交易日历缺窗补拉与水位密度守卫：见 `docs/INVARIANTS.md` I-22；日历/市值静默空结果防线见 I-25。
-- CN_A 手工新增白名单门禁：见 `docs/INVARIANTS.md` I-23（`infer_asset_type` 只做 `instrument.asset_type` 标注，不作门禁依据）。
+- CN_A 手工新增白名单门禁：见 `docs/INVARIANTS.md` I-23（股票按代码段、ETF 只认元数据里的 `asset_type='ETF'`；`infer_asset_type` 只做 `instrument.asset_type` 标注，不作门禁依据）。
+- ETF 数据链路：见 `docs/INVARIANTS.md` I-26（名单是源的正向名单、按 `instrument.asset_type` 路由接口、两类接口成对到齐否则整日失败、按日触顶即定向降级、历史回填按标的取数）。基金接口的调用形态与行数上限以 `docs/DATA_SOURCES.md` §1.1 的实测为准：不支持的参数组合（如 `fund_daily` 多只 `ts_code`）**静默返回空表**，新增调用形态必须先探测再写进适配器。
 - 错误：业务异常带 `code` + `http_status`，挂到 `src/yafip/api/responses.py` 的 `install_error_handlers`（错误码见 ARCHITECTURE §错误码）。
 - 配置：新键进 `src/yafip/config.py` 的 `DEFAULTS` + `VALIDATORS`；`datasource.*` 只经「数据源配置」页读写（/api/config 过滤、拒绝 set_many）。
 - 迁移：`src/yafip/data/migrations.py` 最小脚手架（按 user_version 推进，当前 `user_version=11`，v11 为空操作占位）；schema 变更=新迁移；旧库（`user_version < 10`）由 `init_schema` 版本守卫**直接报错并提示归档**，不迁移；v10 库启动时原地建新表并升到 11。

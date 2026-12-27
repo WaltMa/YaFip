@@ -20,7 +20,8 @@ INDICATOR_START = "2005-01-01"
 # 内置公式 / 指标定义 / 原始层指纹组成版本：任一口径变更时必须递增。
 # 参与 data_version 计算，并用于过期判定（derived_state.config_version 与当前值
 # 不一致即视为过期，避免指纹算法升级后新旧指纹不可比却不被发现）。
-CONFIG_VERSION = "futu-2"
+# futu-3：原始层指纹精度提升到 0.001 并改为四舍五入（state.BAR_SCALES / _scaled）。
+CONFIG_VERSION = "futu-3"
 INDICATOR_SAMPLE_BARS = 60
 MACD_ORDER_MESSAGE = "MACD 的快线周期 fast 必须小于慢线周期 slow"
 

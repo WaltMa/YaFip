@@ -598,6 +598,174 @@ if (!customLine || customLine.data.length !== 2 || customLine.xAxisIndex !== 2) 
 if (klineSrc.indexOf("自定义副图") < 0) fail("工具栏应提供自定义副图选择入口");
 if (klineSrc.indexOf("自定义指标管理") < 0) fail("指标抽屉应提供自定义指标管理列表");
 if (klineSrc.indexOf("include_disabled") < 0) fail("kline.js 拉取指标定义应带 include_disabled 以覆盖停用项");
+// 质量页：前收不连续检查类型可选、类型列显示中文
+const qualityRuleSrc = readPage("quality");
+if (qualityRuleSrc.indexOf("preclose_mismatch") < 0 || qualityRuleSrc.indexOf("前收不连续") < 0) {
+  fail("质量页应提供「前收不连续」(preclose_mismatch) 检查类型");
+}
+if (qualityRuleSrc.indexOf('dataIndex: "check_type", width: 150 },') >= 0) {
+  fail("质量页「类型」列应显示中文标签，而不是直接输出 check_type 代码");
+}
+
+// ---------------------------------------------------------------------
+// ETF 接入契约：白名单页精选清单弹窗（直接渲染模板）、K 线页与浏览页价格精度
+// ---------------------------------------------------------------------
+const etfCatalogFixture = {
+  market: "CN_A", meta_synced: true, watermark: "2026-12-24",
+  categories: ["跨境指数", "红利", "A股宽基", "扩展·黄金", "扩展·行业主题", "扩展·债券商品"],
+  items: [
+    { symbol: "513100.SH", category: "跨境指数", theme: "纳斯达克100", name: "纳指ETF", state: "available",
+      in_whitelist: false, bars: null, needs_backfill: false },
+    { symbol: "510880.SH", category: "红利", theme: "上证红利", name: "红利ETF", state: "available",
+      in_whitelist: true, bars: { first_date: "2007-01-18", last_date: "2026-12-18", rows: 4800 }, needs_backfill: true },
+    { symbol: "510300.SH", category: "A股宽基", theme: "沪深300", name: "300ETF", state: "available",
+      in_whitelist: true, bars: { first_date: "2012-05-28", last_date: "2026-12-24", rows: 3400 }, needs_backfill: false },
+    { symbol: "159920.SZ", category: "跨境指数", theme: "恒生指数", name: null, state: "missing",
+      hint: "元数据里没有这只基金：请先运行「元数据全量同步」", in_whitelist: false, bars: null, needs_backfill: false },
+    { symbol: "515080.SH", category: "红利", theme: "中证红利", name: "某基金", state: "not_etf",
+      hint: "元数据里它不是 ETF，无法导入", in_whitelist: false, bars: null, needs_backfill: false },
+  ],
+  counts: { total: 39, available: 3, in_whitelist: 2, backfilled: 2, needs_backfill: 1 },
+};
+
+function renderModal(props) {
+  const before = rendered.length;
+  Y.etfCatalogModal(props);
+  return rendered.slice(before);
+}
+function buttonIn(list, text) {
+  return list.find(function (r) { return r.name === "antd.Button" && childrenText(r).indexOf(text) >= 0; });
+}
+
+if (!Y.etfCatalog || typeof Y.etfCatalogModal !== "function") {
+  fail("whitelist.js 应暴露精选 ETF 弹窗组件与勾选/回填规则（Y.etfCatalogModal / Y.etfCatalog）");
+} else {
+  if (JSON.stringify(Y.etfCatalog.defaultSelection(etfCatalogFixture)) !== JSON.stringify(["513100.SH"])) {
+    fail("精选 ETF 弹窗应默认勾选「可导入且未在白名单」的 ETF");
+  }
+  if (JSON.stringify(Y.etfCatalog.backfillTargets(etfCatalogFixture)) !== JSON.stringify(["510880.SH"])) {
+    fail("回填历史应只针对「已入白名单，且没有行情或行情落后于水位」的 ETF");
+  }
+
+  const modal = renderModal({ catalog: etfCatalogFixture, selected: ["513100.SH"] });
+  const catalogTable = modal.find(function (r) { return r.name === "antd.Table" && r.props.rowSelection; });
+  if (!catalogTable || catalogTable.props.dataSource !== etfCatalogFixture.items) {
+    fail("精选 ETF 弹窗应渲染清单表格");
+  }
+  if (catalogTable) {
+    const disabledFor = catalogTable.props.rowSelection.getCheckboxProps;
+    const disabled = {};
+    etfCatalogFixture.items.forEach(function (row) { disabled[row.symbol] = disabledFor(row).disabled; });
+    const expected = { "513100.SH": false, "510880.SH": true, "510300.SH": true, "159920.SZ": true, "515080.SH": true };
+    if (JSON.stringify(disabled) !== JSON.stringify(expected)) {
+      fail("已在白名单 / 未同步元数据 / 不是 ETF 的行不可勾选，实际 " + JSON.stringify(disabled));
+    }
+  }
+  const importButton = buttonIn(modal, "导入所选（1）");
+  const backfillButton = buttonIn(modal, "回填历史（1）");
+  if (!importButton || importButton.props.disabled !== false) fail("弹窗应提供「导入所选」按钮并显示勾选数");
+  if (!backfillButton || backfillButton.props.disabled !== false) fail("弹窗应提供「回填历史」按钮并显示待回填数");
+  const fresh = Object.assign({}, etfCatalogFixture, {
+    counts: { total: 39, available: 0, in_whitelist: 2, backfilled: 2, needs_backfill: 0 },
+    items: etfCatalogFixture.items.map(function (row) { return Object.assign({}, row, { needs_backfill: false }); }),
+  });
+  const idleBackfill = buttonIn(renderModal({ catalog: fresh, selected: [] }), "回填历史（0）");
+  if (!idleBackfill || idleBackfill.props.disabled !== true) fail("没有待回填的 ETF 时「回填历史」应禁用");
+
+  // 表格列的 render 在桩环境不会自动执行：直接调用「状态」列，检查每种状态的标签文案
+  if (catalogTable) {
+    const stateColumn = catalogTable.props.columns.find(function (c) { return c.key === "state"; });
+    const rowOf = {};
+    etfCatalogFixture.items.forEach(function (row) { rowOf[row.symbol] = row; });
+    function stateTag(symbol) {
+      const mark = rendered.length;
+      stateColumn.render(undefined, rowOf[symbol]);
+      return rendered.slice(mark).find(function (r) { return r.name === "antd.Tag"; });
+    }
+    const expectedTags = {
+      "513100.SH": "可导入",
+      "510880.SH": "已入白名单 · 待回填历史",
+      "510300.SH": "已入白名单 · 历史到 2026-12-24",
+      "159920.SZ": "未同步元数据",
+      "515080.SH": "不是 ETF",
+    };
+    Object.keys(expectedTags).forEach(function (symbol) {
+      const tag = stateTag(symbol);
+      if (!tag || childrenText(tag) !== expectedTags[symbol]) {
+        fail("精选 ETF 状态标签错误：" + symbol + " 应为「" + expectedTags[symbol] + "」");
+      }
+    });
+    if (!stateTag("159920.SZ") || String(stateTag("159920.SZ").props.title).indexOf("元数据全量同步") < 0) {
+      fail("未同步元数据的 ETF 悬停应提示先运行元数据同步");
+    }
+  }
+
+  const unsynced = renderModal({
+    catalog: Object.assign({}, etfCatalogFixture, { meta_synced: false }), selected: [],
+  });
+  if (!unsynced.some(function (r) { return r.name === "antd.Alert" && r.props.message === "元数据里还没有 ETF 名单"; })) {
+    fail("元数据未同步时应提示先运行「元数据全量同步」");
+  }
+
+  const withInvalid = renderModal({
+    catalog: etfCatalogFixture,
+    selected: [],
+    result: { added: ["513100.SH"], existed: [], invalid: [{ symbol: "159920.SZ", error: "不在元数据中" }] },
+  });
+  const invalidAlert = withInvalid.find(function (r) { return r.name === "antd.Alert" && r.props.type === "warning"; });
+  if (!invalidAlert || String(invalidAlert.props.description).indexOf("159920.SZ：不在元数据中") < 0) {
+    fail("无法导入的 ETF 应在结果里逐只列出原因，不得静默跳过");
+  }
+}
+
+if (!buttonWith("精选ETF")) fail("白名单页应提供「精选ETF」入口");
+if (!rendered.some(function (r) {
+  return r.name === "antd.Table" && Array.isArray(r.props.columns) &&
+    r.props.columns.some(function (c) { return c.dataIndex === "asset_type" && c.title === "类型"; }) &&
+    r.props.columns.some(function (c) { return c.dataIndex === "rule_key"; });
+})) {
+  fail("白名单明细应增加「类型」列（ETF 无市值，需要解释市值为空）");
+}
+for (const needle of ["/whitelist/etf-catalog/import", 'task_type: "bars.range"', 'executor: "tushare.bars.range"']) {
+  if (whitelistSrc.indexOf(needle) < 0) fail("whitelist.js 精选 ETF 应包含：" + needle);
+}
+
+// 价格精度：ETF 显示 3 位小数（1.234 / +0.012），股票仍 2 位；位数来自接口响应的 price_digits
+const etfBars = [
+  { bar_date: "2026-12-24", open: 1.234, high: 1.251, low: 1.23, close: 1.246, pre_close: 1.234,
+    change: 0.012, pct_chg: 0.97, vol: 12300, amount: 15200 },
+];
+const etfParams = [{ dataIndex: 0, axisValue: "2026-12-24", seriesName: "MA5", value: 1.24, marker: "<m>" }];
+if (Y.klineChart) {
+  const chart = Y.klineChart;
+  if (typeof chart.priceDigitsOf !== "function") fail("Y.klineChart 应暴露 priceDigitsOf（接口精度 → tooltip 位数）");
+  const etfTooltip = chart.tooltipHTML(etfParams, etfBars, 3);
+  if (etfTooltip.indexOf("开：1.234") < 0 || etfTooltip.indexOf("收：1.246") < 0 || etfTooltip.indexOf("+0.012") < 0) {
+    fail("ETF 的 tooltip 应显示 3 位小数的价格与涨跌，实际 " + etfTooltip);
+  }
+  const stockTooltip = chart.tooltipHTML(etfParams, etfBars);
+  if (stockTooltip.indexOf("开：1.23") < 0 || stockTooltip.indexOf("+0.01") < 0) {
+    fail("股票的 tooltip 仍应显示 2 位小数，实际 " + stockTooltip);
+  }
+  const etfOption = chart.buildOption(etfBars, {}, [], "VOL", null, null, null, 3);
+  if (String(etfOption.tooltip.formatter([{ dataIndex: 0, axisValue: "2026-12-24" }])).indexOf("收：1.246") < 0) {
+    fail("K线图 tooltip formatter 应按传入的价格精度格式化");
+  }
+  if (klineSrc.indexOf("priceDigitsOf(kline)") < 0) fail("K线页应把接口响应的 price_digits 传给图表 tooltip");
+}
+if (typeof Y.fmt.priceDigits !== "function" || Y.fmt.priceDigits({ price_digits: 3 }) !== 3 ||
+    Y.fmt.priceDigits({}) !== 2 || Y.fmt.priceDigits(null) !== 2) {
+  fail("Y.fmt.priceDigits 应从接口响应读取价格精度（缺省 2 位）");
+}
+if (exploreSrc.indexOf("Y.fmt.priceDigits(data)") < 0) fail("explore.js 应按接口给的 price_digits 显示价格与涨跌");
+if (Y.fmt.instrumentLabel({ market: "CN_A", symbol: "513100.SH", name: "纳指ETF", asset_type: "ETF" }) !==
+    "CN_A 513100.SH 纳指ETF（ETF）") {
+  fail("标的下拉项应对 ETF 追加类型标记");
+}
+if (Y.fmt.instrumentLabel({ market: "CN_A", symbol: "600519.SH", name: "贵州茅台", asset_type: "STOCK" }) !==
+    "CN_A 600519.SH 贵州茅台") {
+  fail("股票的标的下拉项不应追加类型标记");
+}
 
 if (failures) {
   process.exit(1);

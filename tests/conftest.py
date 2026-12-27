@@ -100,7 +100,9 @@ class FakeSource(DataSource):
             columns=DAILY_COLUMNS,
         )
 
-    def get_adj_factor(self, market: str, trade_date: str) -> pd.DataFrame:
+    def get_adj_factor(
+        self, market: str, trade_date: str, symbols: list[str] | None = None
+    ) -> pd.DataFrame:
         if trade_date not in self.OPEN_DATES:
             return pd.DataFrame(columns=ADJ_COLUMNS)
         factor = 2.0 if trade_date == self.OPEN_DATES[-1] else 1.0

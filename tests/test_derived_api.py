@@ -73,7 +73,9 @@ class Stack:
         app = FastAPI()
         install_error_handlers(app)
         app.include_router(routes_derived.router)
-        app.state.ctx = SimpleNamespace(derived=self.service, data=self.data, audit=self.audit)
+        app.state.ctx = SimpleNamespace(
+            derived=self.service, data=self.data, audit=self.audit, repo=Repository(self.db)
+        )
         self.client = TestClient(app)
 
     def rebuild(self, body=None) -> dict:
@@ -645,3 +647,26 @@ def test_rebuild_submit_writes_audit(stack):
     assert len(rows) == 1
     assert rows[0]["target"] == "CN_A"
     assert "scope=market" in rows[0]["detail"]
+
+
+def test_kline_reports_price_digits_by_asset_type(stack):
+    """ETF 的 K 线响应随带 price_digits=3（股票 2 位）：价格按 3 位小数显示，数值不舍入。"""
+    closes = [round(1.234 + index * 0.003, 3) for index in range(30)]
+    seed_series(stack.db, "513100.SH", closes)
+    Repository(stack.db).upsert_instrument(
+        "CN_A", [{"symbol": "513100.SH", "name": "纳指ETF", "asset_type": "ETF"}], source="test"
+    )
+    assert stack.rebuild({"scope": "market", "market": "CN_A"})["status"] == "SUCCESS"
+
+    params = {"market": "CN_A", "symbol": "513100.SH", "start": "2024-01-01", "end": "2024-12-31"}
+    payload = stack.client.get("/api/derived/kline", params=params).json()["data"]
+    assert (payload["asset_type"], payload["price_digits"]) == ("ETF", 3)
+    # 3 位小数的价格全程不舍入：第 3 位（0.003 的步长）必须保留下来
+    assert [item["close"] for item in payload["items"]] == pytest.approx(closes, abs=1e-9)
+    assert payload["items"][1]["close"] - payload["items"][0]["close"] == pytest.approx(0.003, abs=1e-9)
+
+    # 不在元数据里的标的按默认精度（2 位）
+    seed_series(stack.db, "600519.SH", [10.0 + index for index in range(30)])
+    assert stack.rebuild({"scope": "market", "market": "CN_A"})["status"] == "SUCCESS"
+    payload = stack.client.get("/api/derived/kline", params={**params, "symbol": "600519.SH"}).json()["data"]
+    assert (payload["asset_type"], payload["price_digits"]) == (None, 2)

@@ -16,9 +16,13 @@
 
 库中实际分布应与上表一致（以 `bar_daily` 按 `currency/vol_unit/amount_unit` 分组查询为准，不一致属 I-15 缺陷）。
 
-**复权**（`resolve_adj_policy`）：CN_A → `FACTOR`（tushare `adj_factor`，查询时 CTE 计算前/后复权）；HK/US → `NONE` + 占位因子 `1.0`（源不提供复权）。`adj_factor > 0` 是硬约束（I-17）。
+**复权**（`resolve_adj_policy`）：CN_A → `FACTOR`（股票 tushare `adj_factor`、ETF tushare `fund_adj`，查询时 CTE 计算前/后复权）；HK/US → `NONE` + 占位因子 `1.0`（源不提供复权）。`adj_factor > 0` 是硬约束（I-17）。
 
-**资产类型**（`src/yafip/data/market.py` 的 `infer_asset_type`，仅 **executor 边界**推断，用于 `instrument.asset_type` 标注，**不作白名单门禁**，见 I-23）：CN_A 的 SH `000/880/888/899/999` 与 SZ `399` → `INDEX`，SH `51/56/58`、SZ `15/16` → `ETF`，其余 → `STOCK`（含 SH `6`、SZ `00/30`、全部 BJ 及未命中上述规则的代码）；HK/US 一律 `STOCK`。DDL 注释列 `STOCK/ETF/INDEX/VIX`，VIX 尚未接入；实际取值以库内查询为准。该函数对 501/508/526/180 等基金/REITs 段有漏判，故白名单门禁走正向覆盖规则而非它。
+**资产类型**（`instrument.asset_type`，取值 `STOCK` / `ETF` / `INDEX`，DDL 注释另有 `VIX` 预留、尚未接入）。取值来源有两种，源显式提供优先：
+- **源的正向名单**：tushare 场内 ETF——`fund_basic(market='E', status='L')` 中名称含 "ETF" 且不含「联接」的基金（`src/yafip/data/tushare_source.py` 的 `get_fund_list`），恒为 `ETF`。这是白名单门禁（I-23）与接口路由（I-26）的唯一依据。
+- **代码段推断**（`src/yafip/data/market.py` 的 `infer_asset_type`，仅 **executor 边界**、源未提供类型时使用）：CN_A 的 SH `000/880/888/899/999` 与 SZ `399` → `INDEX`，SH `51/56/58`、SZ `15/16` → `ETF`，其余 → `STOCK`（含 SH `6`、SZ `00/30`、全部 BJ 及未命中上述规则的代码）；HK/US 一律 `STOCK`。**只做标注，不作白名单门禁，也不作接口路由依据**；它对 501/508/526/180 等基金/REITs 段有漏判。
+
+**价格精度**：存储、校验、派生计算与接口返回的数值一律不舍入（tushare ETF 报价为 3 位小数）；显示位数由接口响应的 `price_digits` 给出（`src/yafip/data/market.py` 的 `price_digits`：ETF 3 位，其余 2 位），只影响前端展示。
 
 **来源**：`source` 字段在各表中的取值不同——行情/元数据为数据源名（`tushare` / `akshare`），任务为 `manual` / `system`，白名单为 `rule` / `manual`。不要混用。
 
@@ -44,12 +48,12 @@
 |---|---|
 | `instrument.market`, `symbol` | 复合主键；`symbol` 为内部规范化符号 |
 | `instrument.name` | 名称（源提供则填） |
-| `instrument.asset_type` | `STOCK` / `ETF` / `INDEX`（`VIX` 预留）；仅源/代码段推断，非门禁依据 |
-| `instrument.exchange` | 交易所（`SSE` / `SZSE` / `BSE` / `SEHK`）；源未提供时按代码后缀推断（`src/yafip/data/market.py` 的 `infer_exchange`，tushare `stock_basic` 不带该列）；US 多交易所无法由代码判定，为空 |
+| `instrument.asset_type` | `STOCK` / `ETF` / `INDEX`（`VIX` 预留）；来源见 §1「资产类型」。ETF 是白名单门禁与接口路由的依据（I-23 / I-26） |
+| `instrument.exchange` | 交易所（`SSE` / `SZSE` / `BSE` / `SEHK`）；源未提供时按代码后缀推断（`src/yafip/data/market.py` 的 `infer_exchange`，tushare `stock_basic` / `fund_basic` 不带该列）；US 多交易所无法由代码判定，为空 |
 | `instrument.currency` | 币种，与行情表 `market_units` 同源（源未提供时取 `market_units(market)`，I-25） |
-| `instrument.list_date` / `delist_date` | 上市/退市日；退市日期多数为空 |
-| `instrument.status` | `L` 上市 / `D` 退市 / `P` 暂停；**A 股当前只同步 `L`**（`stock_basic list_status='L'`），库中全为 `L` |
-| `instrument.ext_json` | 市场/类型特有字段的 JSON，不打平（异构扩展位） |
+| `instrument.list_date` / `delist_date` | 上市/退市日；退市日期多数为空。ETF：刚成立尚未上市的基金 `list_date` 为空（实测 1,772 只里 8 只，上市后下次同步补上）；已上市基金的首个行情日等于上市日（精选 39 只实测全部一致） |
+| `instrument.status` | `L` 上市 / `D` 退市 / `P` 暂停；**A 股当前只同步 `L`**（`stock_basic` / `fund_basic` 的 `list_status`/`status` = `'L'`），库中全为 `L` |
+| `instrument.ext_json` | 市场/类型特有字段的 JSON，不打平（异构扩展位）。单行 JSON、中文明文。当前只有 ETF 写入：`fund_type`（基金类型：股票型/债券型/货币型等）、`invest_type`（投资风格，可为空）、`benchmark`（业绩比较基准）、`management`（管理人）、`custodian`（托管人）、`found_date`（成立日）；缺失的键不写。股票为 NULL |
 | `instrument.source` | 写入该行的数据源名 |
 | `instrument.updated_at` | 最近更新时间 |
 | `instrument_metric.market`, `symbol`, `metric_key` | 复合主键；同一 `(market,symbol,key)` 覆盖更新 |
@@ -59,14 +63,14 @@
 | `instrument_metric.source` | 数据源名 |
 | `instrument_metric.updated_at` | 最近更新时间 |
 
-当前实现：`metric_key` 仅 `total_mv`，单位 `万元`。指数/VIX 无市值则不写行。
+当前实现：`metric_key` 仅 `total_mv`，单位 `万元`。指数/ETF/VIX 无市值则不写行（ETF 在白名单明细里「市值」为空属正常，可看「类型」列）。
 
 ### `bar_daily` / `bar_adj_factor` — 行情（权威，仅经 staging 写入）
 
 | 字段 | 口径 |
 |---|---|
 | `bar_daily.market`, `symbol`, `trade_date` | 复合主键（WITHOUT ROWID）；`(market,symbol)` 对齐 `instrument` |
-| `open` / `high` / `low` / `close` / `pre_close` | 原始价（未复权）；校验要求 OHLC 合法（I-17 关联因子校验） |
+| `open` / `high` / `low` / `close` / `pre_close` | 原始价（未复权）；校验要求 OHLC 合法（I-17 关联因子校验）。股票与 ETF 同表：股票来自 tushare `daily`，ETF 来自 `fund_daily`（价格 3 位小数，各层不舍入），单位相同 |
 | `vol` | 成交量，单位见 `vol_unit` |
 | `amount` | 成交额，单位见 `amount_unit` |
 | `currency` / `vol_unit` / `amount_unit` | 显式单位三元组，非空约定由 `market_units` 保证（I-15） |
@@ -95,11 +99,11 @@
 | `rule_key` | 命中的规则标识（本期单条件，预留多规则）；手工新增为空 |
 | `metric_value` | 入选时的指标值（市值，与 `whitelist.threshold_wan` 比较） |
 | `as_of_date` | 指标对应日期 |
-| `reason` | 人工维护说明 |
-| `source` | `rule`（自动）/ `manual`（手工） |
+| `reason` | 人工维护说明。精选清单导入默认写 `精选ETF·<分类>·<主题>`（如 `精选ETF·跨境指数·纳斯达克100`），清单见 `src/yafip/data/etf_catalog.py` |
+| `source` | `rule`（自动）/ `manual`（手工；「新增标的」与「精选ETF」导入都是它） |
 | `computed_at` | 入选时间（非空） |
 
-CN_A 手工新增门禁见 `docs/INVARIANTS.md` I-23。
+CN_A 手工新增门禁见 `docs/INVARIANTS.md` I-23。相关审计动作：`whitelist.member_add`（逐只）、`whitelist.etf_import`（一次导入的汇总）。
 
 ### `sync_state` — 增量水位
 
@@ -152,13 +156,13 @@ CN_A 手工新增门禁见 `docs/INVARIANTS.md` I-23。
 | `task.created_at` / `started_at` / `finished_at` | 生命周期时间戳 |
 | `task_log.id` / `task_id` / `ts` / `level` / `message` | 任务日志（自增主键；level 如 INFO/WARN；message 中文，**不含 token**） |
 | `data_quality_issue.id` | 自增主键 |
-| `data_quality_issue.check_type` | 四类：`invalid_ohlc`（OHLC 非法）/ `adj_missing`（复权因子缺失或 ≤0）/ `missing_days`（缺失交易日，可能含停牌）/ `row_count_anomaly`（单日行数偏离中位数） |
+| `data_quality_issue.check_type` | 五类：`invalid_ohlc`（OHLC 非法）/ `adj_missing`（复权因子缺失或 ≤0）/ `preclose_mismatch`（前收不连续：复权因子与上一根 K 线相同，前收却不等于上一根收盘——源侧前收或因子有误，或同一代码更换了主体；因子只与上一根 K 线当天比，停牌期间除权不误报）/ `missing_days`（缺失交易日，可能含停牌）/ `row_count_anomaly`（单日行数偏离中位数） |
 | `data_quality_issue.market`, `symbol`, `trade_date` | 自然键维度；市场级问题（如 row_count_anomaly）symbol 为空，段级问题（missing_days）trade_date 为空；四者构成 UNIQUE |
 | `data_quality_issue.detail` | 具体描述（如 `missing=3/20`、`adj_factor=0`、`rows=1 median=550`） |
 | `data_quality_issue.detected_at` | 检出时间；扫描开始时清空本轮未解决项的时间戳，结束后清除未复现项 |
 | `data_quality_issue.resolved` / `resolved_at` | 是否已解决/解决时间（0=未解决） |
 
-**质量扫描的盲区**：`missing_days` 从 `instrument` 表出发取白名单标的；不在 `instrument` 的标的（如未接入的 ETF）不会被扫描——这正是 I-23 入口门禁要防的静默缺口。
+**质量扫描的盲区**：`missing_days` 从 `instrument` 表出发取白名单标的；不在 `instrument` 的标的不会被扫描——这正是 I-23 入口门禁要防的静默缺口。ETF 已随元数据同步进入 `instrument`（带上市日），所以同样在扫描范围内；但它只核对「上市日之后交易日有没有行情」，发现不了「加入白名单晚于水位、历史没回填」这种缺口——那种情况由白名单页「精选ETF」弹窗的「历史待回填」提示（I-26）。
 
 ## 3. 派生层表（schema v11 新增，仅由 `derived.rebuild` 任务写入）
 
@@ -187,12 +191,12 @@ CN_A 手工新增门禁见 `docs/INVARIANTS.md` I-23。
 | `market`, `symbol`, `period` | 复合主键（WITHOUT ROWID） |
 | `built_through` | 一期等于 `last_date`；预留给未来增量模式 |
 | `raw_fingerprint` | 原始层指纹；完整组成与整数化规则见下文 |
-| `anchor_factor` / `config_version` / `data_version` | 锚点、内置公式版本（当前 `futu-2`）、`hash(raw_fingerprint + anchor_factor + config_version)`。**指纹组成或指标公式变更必须递增 `CONFIG_VERSION`**：新旧指纹/口径不可比，靠版本号暴露过期 |
+| `anchor_factor` / `config_version` / `data_version` | 锚点、内置公式版本（当前 `futu-3`）、`hash(raw_fingerprint + anchor_factor + config_version)`。**指纹组成或指标公式变更必须递增 `CONFIG_VERSION`**：新旧指纹/口径不可比，靠版本号暴露过期 |
 | `row_count` / `status` / `last_built_at` / `error` | 行数、状态（一期成功写 `success`）、构建时间、错误；`building`/`failed` 为增量模式预留 |
 
 **指纹组成**：`bars 行数 : 最大 bar 日期 : 七列行情整数化求和 : 单位列去重值 : 有效因子行数 : 最大有效因子日期 : 因子整数化求和`。七列行情为 `open/high/low/close/pre_close/vol/amount`；`pre_close` 参与派生 `pre_close/change/pct_chg` 计算，单位列会被复制进派生行，因此一并纳入。单位列取 `currency/vol_unit/amount_unit` 每列去重后的非空值，不做数值缩放；只有 `adj_factor > 0` 的有效因子参与因子行数、日期和求和。
 
-**整数化规则**：每个数值列分别计算 `Σ int(value × scale)`，NULL/NaN 跳过，`int()` 向零截断，再用 Python 大整数求和。价格五列（`open/high/low/close/pre_close`）的 `scale=100`，`vol/amount` 的 `scale=1`，`adj_factor` 的 `scale=1000000`；重建与过期检测复用同一函数。
+**整数化规则**：每个数值列分别计算 `Σ round(value × scale)`，NULL/NaN 跳过，四舍五入到 scale 精度，再用 Python 大整数求和。行情七列（`open/high/low/close/pre_close/vol/amount`）的 `scale=1000`（按 0.001：ETF 报价 3 位小数，成交量、成交额也带小数），`adj_factor` 的 `scale=1000000`；重建与过期检测复用同一函数。不能向零截断：浮点乘法误差会让相邻的两个三位小数（如 1.000 与 1.001）截断成同一个整数，末位被数据源修正时指纹不变。
 
 **过期（stale）**：当前原始层指纹 ≠ `derived_state.raw_fingerprint`，或 `derived_state.config_version` ≠ 代码当前 `CONFIG_VERSION`（口径升级），即派生数据过期；`/api/derived/state` 与 `/api/derived/kline` 返回该标记，一期不自动重建。`state_summary` 的全市场指纹扫描按签名（行数/最大日期/最近成功日 K 任务/版本）缓存。
 

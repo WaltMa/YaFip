@@ -32,12 +32,12 @@ def _instrument(db, symbol):
     )
 
 
-def _bar(db, symbol, day, *, high=11.0, low=9.0, close=10.0):
+def _bar(db, symbol, day, *, high=11.0, low=9.0, close=10.0, pre_close=10.0):
     db.execute(
         "INSERT INTO bar_daily(market, symbol, trade_date, open, high, low, close, pre_close, "
         "vol, amount, currency, vol_unit, amount_unit, source) "
-        "VALUES(?, ?, ?, 10.0, ?, ?, ?, 10.0, 1000.0, 10000.0, 'CNY', '股', '元', 'fake')",
-        (MARKET_CN_A, symbol, day, high, low, close),
+        "VALUES(?, ?, ?, 10.0, ?, ?, ?, ?, 1000.0, 10000.0, 'CNY', '股', '元', 'fake')",
+        (MARKET_CN_A, symbol, day, high, low, close, pre_close),
     )
 
 
@@ -49,7 +49,7 @@ def _factor(db, symbol, day, value=1.0):
 
 
 def test_scan_orchestrates_all_checks_and_writes_issues(tmp_path):
-    """scan() 四类检查编排：进度、计数、落库、结果字典。"""
+    """scan() 五类检查编排：进度、计数、落库、结果字典。"""
     db, repo, quality = _service(tmp_path)
     try:
         seed_calendar(db, days=DATES)
@@ -59,7 +59,11 @@ def test_scan_orchestrates_all_checks_and_writes_issues(tmp_path):
             for symbol in SYMBOLS:
                 # 000002.SZ 在首个交易日构造 high < low
                 broken = symbol == "000002.SZ" and day == DATES[0]
-                _bar(db, symbol, day, high=8.0 if broken else 11.0, low=9.0)
+                # 000002.SZ 第二个交易日前收错位（昨收 10，前收 9，因子没变）→ preclose_mismatch
+                _bar(
+                    db, symbol, day, high=8.0 if broken else 11.0, low=9.0,
+                    pre_close=9.0 if symbol == "000002.SZ" and day == DATES[1] else 10.0,
+                )
             # 600519.SH 刻意不写复权因子 → adj_missing × 3
             for symbol in SYMBOLS[:2]:
                 _factor(db, symbol, day)
@@ -75,23 +79,82 @@ def test_scan_orchestrates_all_checks_and_writes_issues(tmp_path):
         assert result["counts"] == {
             "invalid_ohlc": 1,
             "adj_missing": 3,
+            "preclose_mismatch": 1,
             "missing_days": 0,
             "row_count_anomaly": 0,
         }
-        assert result["written"] == 4, result
+        assert result["written"] == 5, result
         assert result["removed"] == 0
-        assert [item[0] for item in ctx.progress_log] == [3, 10, 28, 48, 72, 85, 100]
+        assert [item[0] for item in ctx.progress_log] == [3, 10, 24, 38, 54, 74, 86, 100]
         assert any("质量扫描完成" in message for _level, message in ctx.logs)
 
-        issues = db.query(
-            "SELECT check_type, symbol FROM data_quality_issue ORDER BY check_type, symbol"
-        )
-        assert [(row["check_type"], row["symbol"]) for row in issues] == [
-            ("adj_missing", "600519.SH"),
-            ("adj_missing", "600519.SH"),
-            ("adj_missing", "600519.SH"),
-            ("invalid_ohlc", "000002.SZ"),
+        issues = db.query("SELECT check_type, symbol, trade_date FROM data_quality_issue")
+        assert sorted((row["check_type"], row["symbol"], row["trade_date"]) for row in issues) == [
+            ("adj_missing", "600519.SH", DATES[0]),
+            ("adj_missing", "600519.SH", DATES[1]),
+            ("adj_missing", "600519.SH", DATES[2]),
+            ("invalid_ohlc", "000002.SZ", DATES[0]),
+            ("preclose_mismatch", "000002.SZ", DATES[1]),
         ]
+
+        # 修正数据后重扫：preclose_mismatch 参与标记/清除，未复现的旧问题被清掉
+        db.execute("UPDATE bar_daily SET pre_close=10 WHERE symbol='000002.SZ' AND trade_date=?", (DATES[1],))
+        again = quality.scan(
+            FakeContext("quality-scan-again"),
+            {"market": MARKET_CN_A, "start": DATES[0], "end": DATES[-1], "symbols": SYMBOLS},
+        )
+        assert again["counts"]["preclose_mismatch"] == 0 and again["removed"] == 1
+        assert db.scalar("SELECT COUNT(*) FROM data_quality_issue WHERE check_type='preclose_mismatch'") == 0
+    finally:
+        db.close_all()
+
+
+def test_preclose_mismatch_only_when_factor_unchanged(tmp_path):
+    """前收不连续：因子与上一根 K 线相同、前收却≠上一根收盘才报。
+
+    除权日（因子变了）与停牌期间除权（因子在没有 K 线的日子里变化）都不算；按上一根 K 线比，
+    不按前一个自然日比。
+    """
+    db, repo, quality = _service(tmp_path)
+    try:
+        days = ["2025-01-02", "2025-01-03", "2025-01-06", "2025-01-07", "2025-01-08"]
+        # A.SZ：前收错位，因子没变 → 报
+        _bar(db, "A.SZ", days[0], close=10.0)
+        _bar(db, "A.SZ", days[1], close=9.6, pre_close=9.5)
+        _factor(db, "A.SZ", days[0])
+        _factor(db, "A.SZ", days[1])
+        # B.SZ：除权日，前收按除权参考价调整，因子同步变化 → 不报
+        _bar(db, "B.SZ", days[0], close=10.0)
+        _bar(db, "B.SZ", days[1], close=9.6, pre_close=9.5)
+        _factor(db, "B.SZ", days[0], 1.0)
+        _factor(db, "B.SZ", days[1], 1.05)
+        # C.SZ：停牌三个交易日后复牌，除权发生在停牌期间（因子表逐日存，中间没有 K 线）→ 不报
+        _bar(db, "C.SZ", days[0], close=10.0)
+        _bar(db, "C.SZ", days[4], close=5.0, pre_close=5.0)
+        _factor(db, "C.SZ", days[0], 1.0)
+        _factor(db, "C.SZ", days[1], 1.0)
+        _factor(db, "C.SZ", days[4], 2.0)
+
+        issues = quality._preclose_mismatch(MARKET_CN_A, days[0], days[-1], ["A.SZ", "B.SZ", "C.SZ"])
+        assert [(item["symbol"], item["trade_date"]) for item in issues] == [("A.SZ", days[1])]
+        assert issues[0]["check_type"] == "preclose_mismatch"
+        assert "9.5" in issues[0]["detail"] and days[0] in issues[0]["detail"]
+
+        # 末位级别的错位也要报（ETF 三位小数），并按 symbols / 日期区间过滤
+        _bar(db, "E.SZ", days[0], close=1.234, pre_close=1.234)
+        _bar(db, "E.SZ", days[1], close=1.235, pre_close=1.236)
+        _factor(db, "E.SZ", days[0])
+        _factor(db, "E.SZ", days[1])
+        # G.SZ：因子表晚于行情开始（600018 式：新主体只有后半段历史）——
+        # 前段行情无因子行，按前向填充当 1.0（与派生层 adjuster 同口径），同样要报
+        _bar(db, "G.SZ", days[0], close=10.0)
+        _bar(db, "G.SZ", days[1], close=9.6, pre_close=9.5)
+        _factor(db, "G.SZ", days[2], 1.0)
+        _bar(db, "G.SZ", days[2], close=9.6, pre_close=9.6)
+        assert {item["symbol"] for item in quality._preclose_mismatch(MARKET_CN_A, days[0], days[-1], [])} == {
+            "A.SZ", "E.SZ", "G.SZ",
+        }
+        assert quality._preclose_mismatch(MARKET_CN_A, days[2], days[-1], []) == []
     finally:
         db.close_all()
 
@@ -212,6 +275,35 @@ def test_scan_does_not_purge_missing_days_or_out_of_subset(tmp_path):
         # c) invalid_ohlc 未复现被清除；missing_days 恒保留
         assert ("invalid_ohlc", "000002.SZ") not in remaining
         assert ("missing_days", "000001.SZ") in remaining
+    finally:
+        db.close_all()
+
+
+def test_subset_scan_marks_and_purges_stale_issue_in_subset(tmp_path):
+    """子集扫描 + 日期区间：集合内未复现的旧问题要被清除，集合外的不动。
+
+    回归：mark_scan_start 的参数顺序曾与占位符不一致（标的代码绑到了 BETWEEN 上），
+    SQLite 不报错但匹配不到任何行，子集扫描从不标记、过期问题只能等全量扫描才清。
+    """
+    db, repo, quality = _service(tmp_path)
+    try:
+        seed_calendar(db, days=DATES)
+        for symbol in ("IN.SZ", "OUT.SZ"):
+            _instrument(db, symbol)
+            db.execute(
+                "INSERT INTO data_quality_issue(check_type, market, symbol, trade_date, detail, detected_at, resolved) "
+                "VALUES('preclose_mismatch', ?, ?, ?, '旧问题', '2024-12-01T00:00:00', 0)",
+                (MARKET_CN_A, symbol, DATES[0]),
+            )
+        result = quality.scan(
+            FakeContext("quality-subset-purge"),
+            {"market": MARKET_CN_A, "start": DATES[0], "end": DATES[-1], "symbols": ["IN.SZ"]},
+        )
+        assert result["removed"] == 1
+        rows = {str(r["symbol"]): str(r["detected_at"]) for r in db.query(
+            "SELECT symbol, detected_at FROM data_quality_issue WHERE check_type='preclose_mismatch'"
+        )}
+        assert rows == {"OUT.SZ": "2024-12-01T00:00:00"}
     finally:
         db.close_all()
 

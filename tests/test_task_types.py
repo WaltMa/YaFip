@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pandas as pd
 import pytest
 
@@ -7,7 +9,7 @@ from conftest import FakeContext, FakeSource, make_db, seed_calendar
 
 from yafip.config import ConfigService
 from yafip.core.audit import AuditService
-from yafip.data.base import CALENDAR_COLUMNS, DataSourceError, MV_COLUMNS
+from yafip.data.base import CALENDAR_COLUMNS, DataSourceError, FUND_COLUMNS, MV_COLUMNS
 from yafip.data.market import MARKET_CN_A, MARKET_HK, MARKET_US
 from yafip.data.repository import Repository
 from yafip.data.staging import StagingStore
@@ -46,6 +48,7 @@ def test_meta_sync_all_writes_instrument_and_metric(tmp_path):
     db, repo, handlers = make_handlers(tmp_path)
     result = handlers["tasks.meta_sync_all"](FakeContext("meta-1"), {"market": MARKET})
     assert result["instrument_rows"] == 3
+    assert result["etf_rows"] == 0  # 源不提供基金名单：只同步股票
     assert result["metric_rows"] == 3
     assert repo.instrument_count(MARKET) == 3
     metric = db.query_one(
@@ -225,3 +228,103 @@ def test_meta_sync_fills_exchange_and_currency(tmp_path):
         "000001.SZ": ("SZSE", "CNY"),
         "920001.BJ": ("BSE", "CNY"),
     }
+
+
+# ======================================================================
+# ETF：元数据同步并入场内基金名单（同一个 instrument 单元）
+# ======================================================================
+_FUND_EXT = json.dumps(
+    {
+        "benchmark": '中证"红利"指数, 收益率×95%',
+        "fund_type": "股票型",
+        "management": "国泰基金",
+    },
+    ensure_ascii=False,
+    sort_keys=True,
+)
+_FUND_ROWS = [
+    {
+        "ts_code": "513100.SH", "symbol": "513100", "name": "纳指ETF", "list_date": "2013-05-15",
+        "delist_date": None, "list_status": "L", "asset_type": "ETF", "ext_json": _FUND_EXT,
+    },
+    {
+        "ts_code": "510880.SH", "symbol": "510880", "name": "红利ETF", "list_date": "2006-12-18",
+        "delist_date": None, "list_status": "L", "asset_type": "ETF", "ext_json": None,
+    },
+]
+
+
+class _FundSource(_MarketCapSource):
+    """在 _MarketCapSource 之上提供场内 ETF 名单（列契约 FUND_COLUMNS）。"""
+
+    def get_fund_list(self, market):
+        return pd.DataFrame(_FUND_ROWS, columns=FUND_COLUMNS)
+
+
+def _pin_meta_clock(monkeypatch):
+    monkeypatch.setattr("yafip.data.tasks.meta.market_local_date", lambda market: "2025-01-09")
+    monkeypatch.setattr("yafip.data.tasks.meta.market_closed", lambda market: True)
+
+
+def test_meta_sync_all_includes_etf_from_fund_list(tmp_path, monkeypatch):
+    _pin_meta_clock(monkeypatch)
+    db, repo, handlers = _make_meta_handlers(tmp_path, _FundSource())
+    result = handlers["tasks.meta_sync_all"](FakeContext("meta-etf"), {"market": MARKET})
+
+    assert (result["instrument_rows"], result["etf_rows"], result["metric_rows"]) == (5, 2, 3)
+    assert repo.instrument_count(MARKET) == 5
+    # ETF 没有市值：不写 metric 行
+    assert db.scalar("SELECT COUNT(*) FROM instrument_metric WHERE symbol IN ('513100.SH','510880.SH')") == 0
+
+    etf = repo.get_instrument(MARKET, "513100.SH")
+    assert etf["name"] == "纳指ETF" and etf["asset_type"] == "ETF"
+    assert etf["exchange"] == "SSE" and etf["currency"] == "CNY"
+    assert etf["list_date"] == "2013-05-15" and etf["status"] == "L"
+    # ext_json 经 staging CSV 往返后原样落库：含中文、双引号、逗号的 JSON 不得被破坏
+    assert json.loads(etf["ext_json"]) == {
+        "benchmark": '中证"红利"指数, 收益率×95%', "fund_type": "股票型", "management": "国泰基金",
+    }
+    plain = repo.get_instrument(MARKET, "510880.SH")
+    assert plain["asset_type"] == "ETF" and plain["exchange"] == "SSE" and plain["ext_json"] is None
+
+    stock = repo.get_instrument(MARKET, "600519.SH")
+    assert stock["asset_type"] == "STOCK" and stock["ext_json"] is None
+
+
+def test_meta_sync_symbols_covers_etf_and_stock(tmp_path, monkeypatch):
+    _pin_meta_clock(monkeypatch)
+    db, repo, handlers = _make_meta_handlers(tmp_path, _FundSource())
+
+    only_etf = handlers["tasks.meta_sync_symbols"](
+        FakeContext("meta-etf-1"), {"market": MARKET, "symbols": ["513100.SH"]}
+    )
+    assert (only_etf["instrument_rows"], only_etf["etf_rows"], only_etf["metric_rows"]) == (1, 1, 0)
+    assert repo.instrument_count(MARKET) == 1
+
+    mixed = handlers["tasks.meta_sync_symbols"](
+        FakeContext("meta-etf-2"), {"market": MARKET, "symbols": ["600519.SH", "510880.SH"]}
+    )
+    assert (mixed["instrument_rows"], mixed["etf_rows"], mixed["metric_rows"]) == (2, 1, 1)
+    assert repo.instrument_count(MARKET) == 3
+
+    # 股票名单、基金名单里都找不到才算找不到
+    with pytest.raises(DataSourceError, match="未在标的列表中找到"):
+        handlers["tasks.meta_sync_symbols"](
+            FakeContext("meta-etf-3"), {"market": MARKET, "symbols": ["159999.SZ"]}
+        )
+    assert repo.instrument_count(MARKET) == 3
+
+
+def test_meta_sync_fails_closed_when_fund_list_fails(tmp_path, monkeypatch):
+    """基金名单取不到即整体失败：股票照常同步会让 ETF 名单静默停在旧状态（I-25）。"""
+    _pin_meta_clock(monkeypatch)
+
+    class BrokenFundList(_MarketCapSource):
+        def get_fund_list(self, market):
+            raise DataSourceError("tushare 接口 fund_basic 返回空结果")
+
+    db, repo, handlers = _make_meta_handlers(tmp_path, BrokenFundList())
+    with pytest.raises(DataSourceError, match="标的列表获取失败"):
+        handlers["tasks.meta_sync_all"](FakeContext("meta-nofund"), {"market": MARKET})
+    assert repo.instrument_count(MARKET) == 0
+    assert db.scalar("SELECT COUNT(*) FROM instrument_metric") == 0
