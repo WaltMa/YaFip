@@ -105,7 +105,7 @@ def vacuum(request: Request):
 
 @router.post("/system/cleanup")
 def cleanup(request: Request):
-    """按 task.retention_days 清理终态任务、已处置质量问题与旧白名单 scope。"""
+    """按 task.retention_days 清理终态任务、已处置质量问题、旧选股运行快照与旧白名单 scope。"""
     ctx = get_ctx(request)
     days = ctx.config.get_int("task.retention_days", 90)
     cutoff = (datetime.now() - timedelta(days=max(1, days))).strftime("%Y-%m-%dT%H:%M:%S")
@@ -141,6 +141,9 @@ def cleanup(request: Request):
 
     quality_deleted = ctx.repo.cleanup_resolved_issues(cutoff)
 
+    # 选股运行快照按同一保留期清理；最近一次运行始终保留（概览页依赖它）
+    strategy_deleted = ctx.strategy.prune_snapshots(cutoff)
+
     # 审计日志按同一保留期清理（否则只增不减：每次提交/操作都写一行）
     audit_deleted = ctx.db.execute("DELETE FROM audit_log WHERE ts < ?", (cutoff,))
 
@@ -158,7 +161,7 @@ def cleanup(request: Request):
     ctx.audit.write(
         "system.cleanup",
         f"before={cutoff}",
-        f"tasks={len(ids)} quality={quality_deleted} staging={staging_deleted} audit={audit_deleted}",
+        f"tasks={len(ids)} quality={quality_deleted} strategy_snapshots={strategy_deleted} staging={staging_deleted} audit={audit_deleted}",
     )
     return ok(
         {
@@ -166,6 +169,7 @@ def cleanup(request: Request):
             "deleted": len(ids),
             "deleted_tasks": len(ids),
             "deleted_quality": quality_deleted,
+            "deleted_strategy_snapshots": strategy_deleted,
             "deleted_staging": staging_deleted,
             "deleted_audit": audit_deleted,
         }

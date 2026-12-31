@@ -5,6 +5,102 @@
   const antd = Y.antd;
   const React = window.React;
 
+  // 选股筛选任务的结果：漏斗计数 + 跳转候选池（其余任务类型的结果走通用统计卡与 JSON）
+  function ScreenResult(props) {
+    const S = Y.strategyUi;
+    const result = props.result;
+    const rows = S.funnelRows(result.funnel);
+    return html`<div>
+      <div className="stat-grid">
+        <${antd.Card} size="small">
+          <${antd.Statistic} title="最终池" value=${Y.fmt.num(result.pool_size)} />
+          <div className="empty-note">筛选日 ${result.as_of_date}</div>
+        <//>
+        <${antd.Card} size="small">
+          <${antd.Statistic} title="否决命中" value=${Y.fmt.num(result.veto_count)} />
+          <div className="empty-note">
+            ${result.veto_symbols !== undefined && result.veto_symbols !== null
+              ? "涉及 " + Y.fmt.num(result.veto_symbols) + " 只标的"
+              : "同一标的命中多条规则各计一条"}
+          </div>
+        <//>
+        <${antd.Card} size="small">
+          <${antd.Statistic} title="待复核命中" value=${Y.fmt.num(result.review_count)} />
+          <div className="empty-note">涉及 ${Y.fmt.num(result.review_symbols)} 只最终池标的</div>
+        <//>
+        <${antd.Card} size="small"><${antd.Statistic} title="持仓清仓告警" value=${Y.fmt.num(result.portfolio_alerts)} /><//>
+        <${antd.Card} size="small"><${antd.Statistic} title="因无日 K 被否决" value=${Y.fmt.num(result.no_bars_vetoed)} /><//>
+      </div>
+      <${antd.Descriptions} bordered size="small" column=${5} style=${{ marginBottom: 16 }}>
+        ${rows.map(function (row) {
+          return html`<${antd.Descriptions.Item} key=${row.layer} label=${row.title}>${Y.fmt.num(row.n)} 只<//>`;
+        })}
+      <//>
+      ${result.persisted === false
+        ? html`<${antd.Alert}
+            type="warning"
+            showIcon
+            style=${{ marginBottom: 16 }}
+            message="调试运行：未写入命中、候选池快照与水位"
+            description="带调试标的的运行只把剔除样例放进下方的结果 JSON，不影响已有候选池。"
+          />`
+        : html`<${antd.Alert}
+            type="info"
+            showIcon
+            style=${{ marginBottom: 16 }}
+            message="筛选结果已写入候选池快照"
+            description="候选池是只读研究结论；待复核原因、被剔除明细与 CSV 导出都在候选池页。"
+            action=${html`<${antd.Button}
+              type="primary"
+              onClick=${function () { window.location.hash = "#/sc/pool/" + result.run_id; }}
+            >
+              查看候选池
+            <//>`}
+          />`}
+    </div>`;
+  }
+
+  // 旁路指标接入任务的结果：接入目录状态、各文件的行数，以及「重新筛选后才生效」的提醒
+  function IngestResult(props) {
+    const result = props.result;
+    const items = result.items || [];
+    const note = !result.directory_exists
+      ? { type: "info", message: "接入目录不存在，本次未接入数据", description: "目录 " + result.ingest_dir + " 还不存在。把旁路管道产出的指标文件（CSV 或 JSON）放进去后重新运行即可，这不是故障。" }
+      : !result.files
+        ? { type: "info", message: "没有待接入的文件", description: "接入目录里的文件此前都已接入，或者目录是空的。文件内容变化后，下次运行会自动重新接入。" }
+        : null;
+    const columns = [
+      { title: "文件", dataIndex: "file" },
+      { title: "接入行数", dataIndex: "rows", align: "right", render: Y.fmt.num },
+      { title: "新增", dataIndex: "inserted", align: "right", render: Y.fmt.num },
+      { title: "更新", dataIndex: "updated", align: "right", render: Y.fmt.num },
+      { title: "批内重复", dataIndex: "duplicates", align: "right", render: Y.fmt.num },
+    ];
+    return html`<div>
+      <div className="stat-grid">
+        <${antd.Card} size="small"><${antd.Statistic} title="接入文件" value=${Y.fmt.num(result.files || 0)} /><//>
+        <${antd.Card} size="small"><${antd.Statistic} title="接入行数" value=${Y.fmt.num(result.rows || 0)} /><//>
+        <${antd.Card} size="small"><${antd.Statistic} title="新增" value=${Y.fmt.num(result.inserted || 0)} /><//>
+        <${antd.Card} size="small"><${antd.Statistic} title="更新" value=${Y.fmt.num(result.updated || 0)} /><//>
+        <${antd.Card} size="small"><${antd.Statistic} title="批内重复" value=${Y.fmt.num(result.duplicates || 0)} /><//>
+      <//>
+      ${note
+        ? html`<${antd.Alert} type=${note.type} showIcon style=${{ marginBottom: 16 }} message=${note.message} description=${note.description} />`
+        : html`<${antd.Alert}
+            type="success"
+            showIcon
+            style=${{ marginBottom: 16 }}
+            message="旁路指标已入库"
+            description="新接入的指标要在重新运行选股筛选之后，才会影响候选池与待复核。"
+            action=${html`<${antd.Button} type="primary" onClick=${function () { window.location.hash = "#/sc/run"; }}>去运行筛选<//>`}
+          />`}
+      ${items.length
+        ? html`<${antd.Table} rowKey="file" size="small" pagination=${items.length > 10 ? { pageSize: 10 } : false}
+            dataSource=${items} columns=${columns} style=${{ marginBottom: 16 }} />`
+        : null}
+    </div>`;
+  }
+
   function TaskDetail(props) {
     const id = props.params && props.params.id;
     const task = Y.useApi("/tasks/" + id, [id], 3000);
@@ -64,6 +160,14 @@
     const step = record.status === "PENDING" ? 1 : record.status === "SUCCESS" ? 4 : active ? 2 : 2;
     const result = record.result;
     const failedUnits = (result && result.failed_units) || [];
+    const isScreen = record.task_type === "strategy.screen";
+    const isIngest = record.task_type === "strategy.ingest";
+    // 步骤条是按任务类型近似映射的阶段名（真实阶段以进度条下方的阶段文案与日志为准）
+    const stepTitles = isScreen
+      ? ["创建", "排队", "逐层筛选", "持仓复跑", "完成"]
+      : isIngest
+      ? ["创建", "排队", "扫描目录", "接入文件", "完成"]
+      : ["创建", "排队", "抓取中", "复权计算", "完成"];
 
     const resultColumns = [
       { title: "交易日", dataIndex: "trade_date", width: 130 },
@@ -109,13 +213,7 @@
             style=${{ marginTop: 20 }}
             size="small"
             current=${step}
-            items=${[
-              { title: "创建" },
-              { title: "排队" },
-              { title: "抓取中" },
-              { title: "复权计算" },
-              { title: "完成" },
-            ]}
+            items=${stepTitles.map(function (title) { return { title: title }; })}
           />
         <//>
 
@@ -145,6 +243,8 @@
 
                 ${result
                   ? html`<div>
+                      ${isScreen ? html`<${ScreenResult} result=${result} />` : null}
+                      ${isIngest ? html`<${IngestResult} result=${result} />` : null}
                       <div className="stat-grid">
                         ${result.dates_total !== undefined
                           ? html`<${antd.Card} size="small"><${antd.Statistic} title="交易日" value=${result.dates_total} /><//>`

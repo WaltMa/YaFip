@@ -23,6 +23,15 @@ def wait_for(tasks, task_id, statuses, timeout=5.0):
     raise AssertionError(f"任务 {task_id} 未进入 {statuses}，当前 {tasks.get(task_id)['status']}")
 
 
+def wait_until(predicate, timeout=5.0, message="条件未在限时内成立"):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return
+        time.sleep(0.02)
+    raise AssertionError(message)
+
+
 def make_center(tmp_path):
     db = make_db(tmp_path)
     center = TaskCenter(db, SSEBroker(), max_workers=2)
@@ -220,7 +229,8 @@ def test_success_hook_only_on_real_success(tmp_path):
     center.register("boom", boom)
     ok_id = center.submit(spec("ok"))
     wait_for(center, ok_id, {"SUCCESS"})
-    assert calls == [ok_id]
+    # 回调在状态落库之后才触发：上面的轮询可能先看到 SUCCESS，必须等回调真正执行完再断言
+    wait_until(lambda: calls == [ok_id], message="成功任务应触发成功回调")
 
     fail_id = center.submit(spec("boom"))
     wait_for(center, fail_id, {"FAILED"})
@@ -293,3 +303,61 @@ def test_update_progress_ignores_terminal_task(tmp_path):
     record = center.get(task_id)
     assert record["status"] == "SUCCESS"
     assert record["stage"] == "完成"
+
+
+def test_shutdown_waits_for_the_worker_to_leave_not_just_for_terminal_status(tmp_path):
+    """shutdown(wait_timeout>0) 等的是工作线程真正退出任务。
+
+    状态落成终态之后，线程还要写完成日志、发事件、跑成功回调（如清理 staging 过程文件）。
+    只看状态就返回，调用方接着 close_all() 会把连接拆在它脚下（修复前是进程级访问冲突）。
+    """
+    db, center = make_center(tmp_path)
+    hook_started = threading.Event()
+    hook_release = threading.Event()
+
+    def slow_cleanup(task_id):
+        hook_started.set()
+        hook_release.wait(10)
+
+    center.success_hooks.append(slow_cleanup)
+    center.register("ok", lambda ctx, params: {"value": 1})
+    task_id = center.submit(spec("ok"))
+    wait_for(center, task_id, {"SUCCESS"})
+    assert hook_started.wait(5), "成功回调应已开始"
+    assert center.active_count() == 0, "任务状态已是终态"
+    assert center.inflight_count() == 1, "但工作线程仍在收尾"
+
+    stopped = threading.Event()
+
+    def stop():
+        center.shutdown(wait_timeout=5.0)
+        stopped.set()
+
+    threading.Thread(target=stop, daemon=True).start()
+    time.sleep(0.3)
+    assert not stopped.is_set(), "工作线程还没退出任务，shutdown 不应返回"
+    hook_release.set()
+    assert stopped.wait(5), "工作线程退出任务后 shutdown 应返回"
+    assert center.inflight_count() == 0
+
+
+def test_shutdown_returns_at_the_deadline_when_a_worker_does_not_leave(tmp_path):
+    """等待有上限：handler 卡住不退出时，shutdown 到点返回并把任务落终态。"""
+    db, center = make_center(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+
+    def stuck(ctx, params):
+        started.set()
+        release.wait(10)
+        return {}
+
+    center.register("stuck", stuck)
+    task_id = center.submit(spec("stuck"))
+    assert started.wait(5)
+    began = time.monotonic()
+    center.shutdown(wait_timeout=0.3)
+    assert 0.3 <= time.monotonic() - began < 3, "应等到等待上限再返回"
+    assert center.get(task_id)["status"] == "FAILED"
+    release.set()
+    wait_until(lambda: center.inflight_count() == 0, message="被放行的 handler 结束后，在途计数应归零")

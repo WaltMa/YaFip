@@ -65,8 +65,10 @@ def test_list_executors_for_cn_a(tmp_path):
 
 
 def test_task_type_labels_cover_registry_and_auxiliary_tasks():
-    """中文名表是任务类型展示的唯一来源：注册中心的 5 类与两个辅助任务都必须有中文名。"""
-    assert set(TASK_TYPE_LABELS) == set(TASK_TYPES) | {"quality.scan", "derived.rebuild"}
+    """中文名表是任务类型展示的唯一来源：注册中心的 5 类与各辅助任务都必须有中文名。"""
+    assert set(TASK_TYPE_LABELS) == set(TASK_TYPES) | {
+        "quality.scan", "derived.rebuild", "strategy.screen", "strategy.ingest",
+    }
     assert all(re.search(r"[\u4e00-\u9fff]", label) for label in TASK_TYPE_LABELS.values())
 
 

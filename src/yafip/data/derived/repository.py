@@ -75,16 +75,16 @@ class DerivedRepository:
     @contextmanager
     def read_snapshot(self) -> Iterator[sqlite3.Connection]:
         """只读事务：BEGIN DEFERRED（db.tx() 是 BEGIN IMMEDIATE，会抢写锁，不能复用）。"""
-        conn = self.db.connect()
-        if conn.in_transaction:
-            yield conn
-            return
-        conn.execute("BEGIN DEFERRED")
-        try:
-            yield conn
-        finally:
+        with self.db.connection() as conn:  # 使用中标记：关闭服务时连接不会被从脚下收走
             if conn.in_transaction:
-                conn.execute("COMMIT")  # 只读事务：结束即释放快照
+                yield conn
+                return
+            conn.execute("BEGIN DEFERRED")
+            try:
+                yield conn
+            finally:
+                if conn.in_transaction:
+                    conn.execute("COMMIT")  # 只读事务：结束即释放快照
 
     def read_symbol(self, market: str, symbol: str) -> tuple[pd.DataFrame, pd.DataFrame, str]:
         """同一只读快照内读取完整行情、因子并计算原始层指纹。"""
@@ -96,9 +96,9 @@ class DerivedRepository:
 
     def current_fingerprint(self, market: str, symbol: str) -> str:
         """原始层当前指纹（过期检测用；与重建使用同一个函数）。"""
-        conn = self.db.connect()
-        bars = conn.execute(FINGERPRINT_BAR_SELECT, (market, symbol)).fetchall()
-        factors = conn.execute(FINGERPRINT_FACTOR_SELECT, (market, symbol)).fetchall()
+        with self.db.connection() as conn:
+            bars = conn.execute(FINGERPRINT_BAR_SELECT, (market, symbol)).fetchall()
+            factors = conn.execute(FINGERPRINT_FACTOR_SELECT, (market, symbol)).fetchall()
         return state.fingerprint_from_rows([tuple(row) for row in bars], [tuple(row) for row in factors])
 
     def bar_count(self, market: str | None = None) -> int:

@@ -173,3 +173,18 @@ body {
 .clickable-row {
   cursor: pointer;
 }
+
+/* 图表容器：高度含坐标轴文字带，避免图表装得下、轴标签却被挤出滚动条 */
+.chart-box {
+  width: 100%;
+  height: 300px;
+}
+
+/* 可下钻表格的当前层（选中行） */
+.ant-table-wrapper .ant-table-tbody > tr.row-active > td {
+  background: #e6f4ff;
+}
+
+.ant-table-wrapper .ant-table-tbody > tr.row-clickable > td {
+  cursor: pointer;
+}

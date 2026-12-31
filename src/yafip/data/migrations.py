@@ -23,9 +23,9 @@ def migrate_base_v10(db: Database) -> None:
     schema.sql 已建全表并将 user_version 置为 10，本迁移仅在异常路径兜底
     （例如手工改过版本号）时把版本推进到 10。
     """
-    conn = db.connect()
-    if conn.execute("PRAGMA user_version").fetchone()[0] < 10:
-        conn.execute("PRAGMA user_version = 10")
+    with db.connection() as conn:
+        if conn.execute("PRAGMA user_version").fetchone()[0] < 10:
+            conn.execute("PRAGMA user_version = 10")
 
 
 def migrate_derived_v11(db: Database) -> None:
@@ -36,9 +36,18 @@ def migrate_derived_v11(db: Database) -> None:
     """
 
 
+def migrate_strategy_v12(db: Database) -> None:
+    """v12 占位迁移：研究域 6 张 strategy_* 表由 schema.sql 的幂等 DDL 创建。
+
+    现有 v11 库启动时先执行 schema.sql（建新表并把 user_version 置为 12），
+    再应用本迁移；没有需要搬迁的数据，保持空操作以保证幂等。
+    """
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[Database], None]]] = [
     (10, "migrate_base_v10", migrate_base_v10),
     (11, "migrate_derived_v11", migrate_derived_v11),
+    (12, "migrate_strategy_v12", migrate_strategy_v12),
 ]
 
 

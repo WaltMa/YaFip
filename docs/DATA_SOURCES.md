@@ -61,6 +61,8 @@ CN_A 日 K 覆盖事实：tushare `daily` 按 `trade_date` 返回全市场，实
 5. `src/yafip/server.py` 的 `build_context` 接入源实例；`routes_datasource` 按名解析（`ctx.source` / `ctx.akshare_source`）；
 6. 复权策略走 `src/yafip/data/tasks/policy.py` 的 `resolve_adj_policy`（CN_A→FACTOR，其余→NONE/1.0）；单位走 `market_units`。
 
+选股策略的旁路指标不经过这里：它们是文件形式的产物，不是 `DataSource`，接入契约见本文 §6。
+
 ## 5. 待接入清单（机制已就位）
 
 - A股指数（`index_daily`）——tushare 接口待接线；指数不在 `daily`/`fund_daily` 返回中，白名单入口按 I-23 拒绝。
@@ -70,3 +72,41 @@ CN_A 日 K 覆盖事实：tushare `daily` 按 `trade_date` 返回全市场，实
 - 美股 VIX（`^VIX`）——Sina 无接口；可选 `index_global_hist_em`（限流风险）。
 - 港美股市值接口——评估 akshare 估值类接口数据质量后再定。
 - HK/US 未来交易日历——需 HKEX/NYSE 日历数据源（当前由指数日K推导历史日）。
+
+## 6. 旁路指标产物（选股策略的接入契约）
+
+选股策略用到的财报 / 治理 / 公告事件 / 估值分位不来自上面的数据源，也不由系统联网获取：它们由**旁路管道**（你自己的脚本、数据供应商的导出文件，或大模型抽取结果）产出到文件，系统只做校验与入库（`src/yafip/strategy/ingest.py`，红线 I-33）。新增一种产物前先对照本节；产物不合规时修正产物，不要为了迁就产物放宽校验。
+
+**放置与触发**
+
+- 目录：`strategy.ingest_dir`（默认 `data/research/ingest`，相对项目根；已被 `.gitignore` 的 `/data/` 忽略）。目录不会自动创建，需要自己建。
+- 触发：在选股概览页点「扫描接入目录」，或调用 `POST /api/strategy/ingest`（任务 `strategy.ingest`，人工触发）；也可以不放文件，直接用 `POST /api/strategy/metrics/ingest` 提交一批行。
+- 文件：目录下的 `*.csv`（UTF-8，可带 BOM）和 `*.json`（行数组，或形如 `{"rows": [...]}`）。不递归，按文件名顺序处理。**每个文件是一批，整批成败**。接入成功的文件会留下 `<文件名>.done` 标记（含文件校验和）；文件内容变化后才会重新接入。
+
+**行格式**（列与 `strategy_metric` 表对齐；`market` / `symbol` / `metric_key` / `as_of_date` 必填，其余可省略）
+
+| 列 | 说明 |
+|---|---|
+| `market` / `symbol` | 本期只接 `CN_A`；`symbol` 带交易所后缀（如 `600519.SH`），入库前规范化 |
+| `metric_key` | 必须是 `src/yafip/strategy/metrics.py` 里登记的**旁路**指标。内置指标（ST 标记、上市年限、总市值、成交额等）由系统从原始层推导，不接受接入 |
+| `as_of_date` | 指标对应的日期（`YYYY-MM-DD`），不得晚于今天；筛选只读取不晚于筛选日的行 |
+| `value` / `text_value` | 数值型指标填 `value`，枚举 / 文本型填 `text_value`，另一列留空 |
+| `period` | 报告期或窗口的规范键（如 `5Y` / `3Y`），留空取该指标的默认值。公告事件是自由标识，留空时取「日期:事件类型」；同一标的同一天的多条事件请给出各不相同的 `period` |
+| `source` | `external`（默认）/ `tushare` / `llm`。同一指标有多个来源时都保留，读取时按 `tushare > external > llm` 取一行 |
+| `doc_ref` | JSON 对象。`source=llm` 的行必须带原文坐标 `doc_id` / `page` / `section` / `char_span` / `quote`（抽取结果要能回溯）；`pe_pct_5y` 必须申报 `window_start` / `window_end` / `excluded_ratio`，排除比例超过 20% 的分位值会被拒绝 |
+| `confidence` | 0 到 1，大模型抽取的置信度。低于 `strategy.llm_confidence_min`（默认 0.75）的行照常入库，但只会转人工，不会否决 |
+| `calc_version` | `pe_pct_5y` 必填，且必须等于当前口径 `pct-v1`；其它指标留空 |
+| `unit` | 可选的说明文字，不参与判定 |
+
+示例（CSV；`doc_ref` 里的双引号按 CSV 规则写成两个双引号）：
+
+```csv
+market,symbol,metric_key,period,value,text_value,as_of_date,source,doc_ref,confidence,calc_version
+CN_A,600519.SH,roe_5y_mean,5Y,0.28,,2026-12-28,external,,,
+CN_A,600519.SH,audit_opinion,,,标准无保留,2026-12-28,llm,"{""doc_id"":""ann-1"",""page"":3,""section"":""二"",""char_span"":[120,168],""quote"":""……""}",0.86,
+CN_A,600519.SH,pe_pct_5y,5Y,0.32,,2026-12-28,external,"{""window_start"":""2021-12-28"",""window_end"":""2026-12-28"",""excluded_ratio"":0.04}",,pct-v1
+```
+
+**会被整批拒绝的情况**（返回错误码 8003，并指出是第几行、什么问题；这一批一行都不入库）：指标键未登记或是内置指标；枚举值不在白名单内（审计意见五种、公告事件九种，见 `docs/DATA_DICTIONARY.md` 的指标键表）；`period` 与规范报告期不一致；`calc_version` 不是当前口径；大模型抽取的行缺少原文坐标或坐标字段不全；估值分位没有申报口径，或排除比例过高；日期格式不对或晚于今天；`value` 不是有限数值；单批行数超过 `strategy.ingest_max_rows`（默认 200,000）；文件不是 UTF-8 编码。
+
+**接入之后**：必须重新运行一次选股筛选，新指标才会影响候选池与待复核（选股概览页的「旁路指标覆盖」卡片会提示）。接入只写旁路指标表，不改动原始层、白名单、规则和已有的候选池。

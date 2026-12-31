@@ -25,6 +25,7 @@ from yafip.api import (
     routes_executors,
     routes_fetch,
     routes_overview,
+    routes_strategy,
     routes_system,
     routes_task,
     routes_whitelist,
@@ -49,6 +50,8 @@ from yafip.data.staging import StagingStore
 from yafip.data.tasks.handlers import build_task_handlers
 from yafip.data.tushare_source import TushareSource
 from yafip.data.whitelist import WhitelistService
+from yafip.strategy.handlers import HANDLER_INGEST, HANDLER_SCREEN, make_ingest_handler, make_screen_handler
+from yafip.strategy.service import StrategyService
 
 logger = logging.getLogger("yafip")
 
@@ -116,6 +119,12 @@ def build_context(root: Path) -> AppContext:
     ).items():
         tasks.register(name, fn)
 
+    # 研究域：选股策略（辅助任务，直连提交，人工触发）。构造期不写库：
+    # 规则种子在首次 strategy.screen 运行时写入；原始层与派生层写入路径零改动。
+    strategy = StrategyService(root, db, repo, config, audit, tasks)
+    tasks.register(HANDLER_SCREEN, make_screen_handler(strategy))
+    tasks.register(HANDLER_INGEST, make_ingest_handler(strategy))
+
     # 启动恢复：RUNNING/STOPPING -> FAILED（可重跑，断点保留）
     recovered = tasks.recover()
     if recovered:
@@ -139,6 +148,7 @@ def build_context(root: Path) -> AppContext:
         executors=executors,
         staging=staging,
         derived=derived,
+        strategy=strategy,
     )
 
 
@@ -227,6 +237,7 @@ def create_app(root: Path) -> FastAPI:
         routes_task,
         routes_system,
         routes_derived,
+        routes_strategy,
     ):
         app.include_router(module.router)
 

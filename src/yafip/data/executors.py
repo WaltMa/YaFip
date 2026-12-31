@@ -50,6 +50,8 @@ TASK_TYPE_LABELS: dict[str, str] = {
     "bars.range": "日K指定区间同步",
     "quality.scan": "质量扫描",
     "derived.rebuild": "派生数据重建",
+    "strategy.screen": "选股策略筛选",
+    "strategy.ingest": "旁路指标接入",
 }
 
 

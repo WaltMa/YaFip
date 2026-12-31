@@ -19,6 +19,7 @@ from yafip.data.repository import Repository
 from yafip.data.service import DataService
 from yafip.data.staging import StagingStore
 from yafip.data.whitelist import WhitelistService
+from yafip.strategy.service import StrategyService
 
 
 @dataclass
@@ -39,3 +40,4 @@ class AppContext:
     executors: ExecutorRegistry
     staging: StagingStore
     derived: DerivedService
+    strategy: StrategyService

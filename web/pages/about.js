@@ -15,8 +15,8 @@
               <${antd.Descriptions} column=${1} size="small">
                 <${antd.Descriptions.Item} label="版本">v${Y.version}<//>
                 <${antd.Descriptions.Item} label="定位">本地运行的量化数据底座（A股 / 港股 / 美股）<//>
-                <${antd.Descriptions.Item} label="范围">数据底座：多市场日 K + 复权因子 + 白名单 + 任务系统<//>
-                <${antd.Descriptions.Item} label="不做">实盘交易 / 券商下单（永久不做）；策略 / 回测为后续规划<//>
+                <${antd.Descriptions.Item} label="范围">数据底座：多市场日 K + 复权因子 + 白名单 + 任务系统；选股策略（A 股候选池，只读建议）<//>
+                <${antd.Descriptions.Item} label="不做">实盘交易 / 券商下单（永久不做）；回测为后续规划<//>
                 <${antd.Descriptions.Item} label="技术栈">FastAPI · SQLite(WAL) · React 18 + antd 5 UMD · ECharts<//>
                 <${antd.Descriptions.Item} label="API 文档">${html`<a href="/docs" target="_blank" rel="noreferrer">/docs</a>`}<//>
               <//>
@@ -82,6 +82,10 @@
                 <li>港美股执行器本期未实现（占位不可用）；复权对 HK/US 一律 NONE/1.0，具体折算待数据源确定后立项。</li>
                 <li>白名单任务仅手动触发；白名单为空时日 K 任务拒绝执行，不会自动退化为全量。</li>
                 <li>全部任务均由界面人工触发，系统无常驻定时调度。</li>
+                <li>选股候选池与白名单无关：日 K 只覆盖白名单，不在白名单的大盘股会被流动性规则按「无日 K 数据」否决（数据未覆盖，不是流动性问题）。</li>
+                <li>选股告警是人工运行级：只在你运行筛选时检测。财报 / 治理 / 公告 / 估值等旁路指标需要把产物放进接入目录再扫描入库，系统不联网取数；接入之前，依赖它们的规则一律转人工。</li>
+                <li>选股的持仓填报、决策记录与命中复核只留痕：系统不下单、不自动改持仓，也不对决策做判定；复核清单、「单票是否超限」与行业集中度的判断都由你完成。</li>
+                <li>持仓填报后要重新运行筛选才会更新持仓告警；旁路指标接入后同理。</li>
                 <li>服务停止为平滑退出：停止接收新任务，等待运行中任务结束后退出；重启请执行 start_yafip 脚本的 restart。</li>
               </ul>
             <//>

@@ -667,10 +667,21 @@ class TaskCenter:
                 continue
         return killed
 
+    def inflight_count(self) -> int:
+        """仍在任务线程里执行的工作数（内存计数）。
+
+        比任务状态更严格：状态落成终态后，线程还要写完成日志、发事件、跑成功回调
+        （如清理 staging 过程文件），这些做完之前都算在内。
+        """
+        with self._lock:
+            return self._active
+
     def shutdown(self, wait_timeout: float = 0.0) -> None:
         """关闭线程池；把残留 PENDING/RUNNING/STOPPING 统一落终态（FAILED）。
 
-        - 先取消未启动的 future；wait_timeout>0 时等运行中任务结束（有界）；
+        - 先取消未启动的 future；wait_timeout>0 时等运行中任务结束（有界）——
+          等的是工作线程真正退出任务，而不只是状态变成终态：状态落库后线程还在收尾
+          （完成日志 / 事件 / 成功回调），此时调用方接着关闭数据库连接，不能拆在它脚下；
         - 超时/直接调用时把残留活跃任务标记 FAILED（含 STOPPING：kill 后 handler
           仍卡在 IO 的任务），避免 Ctrl+C 后任务永远占着 lock_key。
         """
@@ -678,9 +689,9 @@ class TaskCenter:
         if wait_timeout and wait_timeout > 0:
             deadline = time.monotonic() + wait_timeout
             while time.monotonic() < deadline:
-                if self.active_count() == 0:
+                if self.active_count() == 0 and self.inflight_count() == 0:
                     break
-                time.sleep(0.2)
+                time.sleep(0.05)
         self.db.execute(
             """
             UPDATE task SET status='FAILED', error=?, finished_at=?, stage='中断'

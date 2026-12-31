@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import re
 import threading
 from datetime import datetime
 from typing import Any, Callable
@@ -25,6 +26,12 @@ DEFAULTS: dict[str, str] = {
     "staging.retention_days": "30",
     "task.retention_days": "90",
     "sse.heartbeat_sec": "15",
+    # 选股策略子系统（研究域）：旁路指标接入与人工复核的运行参数
+    "strategy.ingest_max_rows": "200000",
+    "strategy.llm_confidence_min": "0.75",
+    "strategy.pool_top_n": "50",
+    "strategy.ingest_dir": "data/research/ingest",
+    "strategy.event_valid_days": "730",
 }
 
 # CPU 并发限流键已落地（DEFAULTS + VALIDATORS），界面「系统设置」可见可配。
@@ -96,6 +103,18 @@ def _require_iso_date(key: str, value: Any) -> None:
         raise ConfigError(f"{key} 必须是 YYYY-MM-DD 日期，收到：{value}") from None
 
 
+def _require_rel_path(key: str, value: Any) -> None:
+    """项目根下的相对路径：非空、不是绝对路径、不含 `..`（否则可指向根目录之外）。"""
+    text = str(value).strip()
+    parts = [part for part in re.split(r"[\\/]+", text) if part]
+    if not text or not parts:
+        raise ConfigError(f"{key} 必须是非空的相对路径，收到：{value}")
+    if re.match(r"^([A-Za-z]:|[\\/])", text):
+        raise ConfigError(f"{key} 必须是项目根下的相对路径（不能是绝对路径），收到：{value}")
+    if ".." in parts or "\x00" in text:
+        raise ConfigError(f"{key} 不能包含 ..，收到：{value}")
+
+
 # 写入校验：防止 0 值触发 SSE 死循环（heartbeat_sec=0 → wait_for 立即超时）、
 # 非法端口/负数并发等让服务进入不可用状态。未列出的 key 不做值校验。
 VALIDATORS: dict[str, Callable[[Any], None]] = {
@@ -113,6 +132,11 @@ VALIDATORS: dict[str, Callable[[Any], None]] = {
     "sse.heartbeat_sec": lambda v: _require_int("sse.heartbeat_sec", v, 1, 3600),
     "data.start_date": lambda v: _require_iso_date("data.start_date", v),
     "whitelist.threshold_wan": lambda v: _require_float("whitelist.threshold_wan", v, 0.0, None),
+    "strategy.ingest_max_rows": lambda v: _require_int("strategy.ingest_max_rows", v, 1, 1_000_000),
+    "strategy.llm_confidence_min": lambda v: _require_float("strategy.llm_confidence_min", v, 0.0, 1.0),
+    "strategy.pool_top_n": lambda v: _require_int("strategy.pool_top_n", v, 1, 1000),
+    "strategy.ingest_dir": lambda v: _require_rel_path("strategy.ingest_dir", v),
+    "strategy.event_valid_days": lambda v: _require_int("strategy.event_valid_days", v, 0, 36500),
 }
 
 

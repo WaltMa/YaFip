@@ -18,6 +18,7 @@ from yafip.data.executors import ExecutorError
 from yafip.data.fetcher import FetchParamError
 from yafip.data.market import MarketError
 from yafip.data.whitelist import WhitelistError
+from yafip.strategy.errors import IngestError, RuleError, StrategyError
 
 ERRORS = {
     "1001": "CONFIG_NOT_FOUND",
@@ -34,6 +35,9 @@ ERRORS = {
     "5001": "WHITELIST_INVALID",
     "5002": "MV_UNIT_MISMATCH",
     "6001": "MARKET_INVALID",
+    "8001": "STRATEGY_INVALID",
+    "8002": "STRATEGY_RULE_INVALID",
+    "8003": "STRATEGY_INGEST_INVALID",
 }
 
 
@@ -93,6 +97,9 @@ def install_error_handlers(app: FastAPI) -> None:
         DerivedError,
         MarketError,
         WhitelistError,
+        StrategyError,
+        RuleError,
+        IngestError,
     ):
         app.add_exception_handler(cls, domain_error_handler)
     app.add_exception_handler(Exception, unhandled_error_handler)

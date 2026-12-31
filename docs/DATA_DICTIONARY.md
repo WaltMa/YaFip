@@ -1,6 +1,6 @@
-# YaFip 数据字典（当前库 user_version=11）
+# YaFip 数据字典（当前库 user_version=12）
 
-> 权威 DDL 见 `src/yafip/core/schema.sql`（19 张表）；本文解释**字段口径与枚举来源**，不复制 DDL。
+> 权威 DDL 见 `src/yafip/core/schema.sql`（25 张表）；本文解释**字段口径与枚举来源**，不复制 DDL。
 > 架构见 `ARCHITECTURE.md`；红线见 `INVARIANTS.md`；排障见 `RUNBOOK.md`。
 > 通用约定：日期 `YYYY-MM-DD`，时间戳 `YYYY-MM-DDTHH:MM:SS`；`market ∈ {CN_A, HK, US}`；`symbol` 是内部规范化符号（executor 边界生成），`ts_code` 只是源侧字段。
 
@@ -59,7 +59,7 @@
 | `instrument_metric.market`, `symbol`, `metric_key` | 复合主键；同一 `(market,symbol,key)` 覆盖更新 |
 | `instrument_metric.metric_value` | 指标值（REAL） |
 | `instrument_metric.unit` | 单位；当前 `total_mv` 为 `万元`（tushare `daily_basic` 原单位） |
-| `instrument_metric.as_of_date` | 指标快照日期 = 市场本地最近**已收盘**交易日（未收盘取昨日，与增量窗口同口径，I-25）。**不是历史版本**：同 key 覆盖写，无法回溯旧值（README「后续方向」已说明） |
+| `instrument_metric.as_of_date` | 指标快照日期 = 市场本地最近**已收盘**交易日（未收盘取昨日，与增量窗口同口径，I-25）。**不是历史版本**：同 key 覆盖写，无法回溯旧值（README「后续方向」已说明）；因此选股筛选日不得早于市值快照日（I-32） |
 | `instrument_metric.source` | 数据源名 |
 | `instrument_metric.updated_at` | 最近更新时间 |
 
@@ -109,12 +109,12 @@ CN_A 手工新增门禁见 `docs/INVARIANTS.md` I-23。相关审计动作：`whi
 
 | 字段 | 口径 |
 |---|---|
-| `market`, `dataset`, `scope` | 复合主键；`dataset` 当前 `bars`（`meta` 预留），`scope` 恒 `WHITELIST` |
-| `last_trade_date` | 上次整次成功的窗口最后开市日；仅 `bars.incremental` 且无失败、无显式 symbols 时推进（I-04/I-21） |
+| `market`, `dataset`, `scope` | 复合主键；行情水位为 `dataset='bars'` / `scope='WHITELIST'`（`meta` 预留）。研究域另有一行 `dataset='STRATEGY'` / `scope='SCREEN'`（v12） |
+| `last_trade_date` | 行情：上次整次成功的窗口最后开市日；仅 `bars.incremental` 且无失败、无显式 symbols 时推进（I-04/I-21）。研究域：最近一次成功落库的筛选日 |
 | `last_success_at` | 最近一次成功推进时间 |
 | `status` | 最近同步状态；当前库为 `ok` |
 
-**水位与白名单内容解耦**（脱钩、`bars.range` 任务及 fetcher 内部 `full/repair` mode 不推进、空窗口 no-op 等语义见 I-04、I-21；`full/repair` 当前未暴露为 task_type）。不要手工改此表（见 `docs/RUNBOOK.md` §2）。
+**水位与白名单内容解耦**（脱钩、`bars.range` 任务及 fetcher 内部 `full/repair` mode 不推进、空窗口 no-op 等语义见 I-04、I-21；`full/repair` 当前未暴露为 task_type）。`STRATEGY/SCREEN` 行只在选股筛选整次成功落库后推进，带调试标的的运行不推进（I-32）；现有读方都按 `dataset='bars'` 过滤，两行互不影响。不要手工改此表（见 `docs/RUNBOOK.md` §2）。
 
 ### `staging_batch` — staging 批次登记（文件本体在 `data/staging/`）
 
@@ -139,13 +139,13 @@ CN_A 手工新增门禁见 `docs/INVARIANTS.md` I-23。相关审计动作：`whi
 | 字段 | 口径 |
 |---|---|
 | `task.id` | 主键（文本 ID） |
-| `task.task_type` | `meta.sync_all` / `meta.sync_symbols` / `whitelist.update` / `bars.incremental` / `bars.range`（+ 辅助任务 `quality.scan` / `derived.rebuild`） |
-| `task.executor` | 常规任务为注册名，如 `tushare.bars.incremental`；1 executor 只绑 1 task_type（I-05）。辅助任务不经注册表，落库标识分别为 `tushare.quality.scan`（`quality.scan`）/ `local.derived.rebuild`（`derived.rebuild`） |
+| `task.task_type` | `meta.sync_all` / `meta.sync_symbols` / `whitelist.update` / `bars.incremental` / `bars.range`（+ 辅助任务 `quality.scan` / `derived.rebuild` / `strategy.screen` / `strategy.ingest`） |
+| `task.executor` | 常规任务为注册名，如 `tushare.bars.incremental`；1 executor 只绑 1 task_type（I-05）。辅助任务不经注册表，落库标识分别为 `tushare.quality.scan`（`quality.scan`）/ `local.derived.rebuild`（`derived.rebuild`）/ `local.strategy.screen`（`strategy.screen`）/ `local.strategy.ingest`（`strategy.ingest`） |
 | `task.market` | `CN_A` / `HK` / `US` / NULL（跨市场） |
 | `task.source` | `manual` / `system`；无例行调度，一律人工触发（I-09） |
 | `task.lock_key` | `(task_type, market)` 派生，同键互斥 |
 | `task.params` | 参数 JSON（提交时已注入 market/executor） |
-| `task.handler` | 常规提交为 `tasks.*` / `tasks_ak.*`，提交时校验与 executor 匹配；辅助任务为 `data.quality` / `data.derived_rebuild`，直连提交；历史兼容 handler `data.fetch` / `data.whitelist` 仅用于旧任务重试，不用于新提交 |
+| `task.handler` | 常规提交为 `tasks.*` / `tasks_ak.*`，提交时校验与 executor 匹配；辅助任务为 `data.quality` / `data.derived_rebuild` / `data.strategy_screen` / `data.strategy_ingest`，直连提交；历史兼容 handler `data.fetch` / `data.whitelist` 仅用于旧任务重试，不用于新提交 |
 | `task.status` | 状态机：`PENDING` → `RUNNING` → `SUCCESS` / `FAILED` / `KILLED`；停止中 `STOPPING`。终态集合 `{SUCCESS,FAILED,KILLED}` |
 | `task.progress` | 进度 0~100 |
 | `task.stage` | 阶段描述（中文） |
@@ -219,6 +219,107 @@ CN_A 手工新增门禁见 `docs/INVARIANTS.md` I-23。相关审计动作：`whi
 - `derived_indicator_cache`：主键 `(market, symbol, period, indicator_id, params_hash, data_version)`，`series_json` 存指标结果；实时计算成为瓶颈时启用，不改其他表。
 - `dataset_def`：训练数据配方（`symbols_json` / `period` / `adj_mode` / `indicators_json` / `label_spec_json` / `data_version` / `output_path` 等）与版本；保证实验可复现。导出的 CSV 文件本身是最终产物，不依赖 DB 回滚。
 
-## 4. 已废弃表（不要再引用）
+## 4. 研究域表（schema v12 新增，6 张；只经 `src/yafip/strategy/repository.py` 写入，I-27）
+
+选股策略子系统（CN_A 单市场）的规则输入/输出与人工决策留痕。它**只读**原始层（`instrument` / `instrument_metric` / `bar_daily` / `trade_calendar` / `whitelist_member`），不改白名单、不下单（I-28 / I-31）。语义约束（写入边界、规则版本化、缺失三态、时点口径、旁路接入边界）的唯一规范源是 `INVARIANTS.md` I-27~I-33，此处只解释字段。
+
+**写入方**：规则 / 命中 / 池快照随 `strategy.screen` 任务写入；`strategy_metric` 随旁路接入写入（`strategy.ingest` 任务或 `POST /api/strategy/metrics/ingest`）；`strategy_position` 随持仓接口写入；`strategy_decision` 随决策接口写入（只追加）。全部写入只经 `StrategyRepository`（I-27）。
+
+### `strategy_rule` — 版本化规则（只插入，不更新）
+
+| 字段 | 口径 |
+|---|---|
+| `rule_id`, `version` | 复合主键；同一 `rule_id` 的新阈值以新 `version` 行表达，旧行原样保留（I-29） |
+| `layer` | `L1` 硬排雷 / `L2` 规模流动性 / `L3` 质地分红 / `L4` 估值排序（`L0` 是全集、`L5` 是人工复核，不设规则） |
+| `severity` | `VETO` 剔除 / `REVIEW` 转人工（不剔除）/ `SCORE` 加分（只排序） |
+| `scope` | `universe`（候选池）/ `portfolio`（持仓）/ `candidate` |
+| `metric_key` | 必须在 `src/yafip/strategy/metrics.py` 的 `METRIC_SPECS` 注册（见下「指标键」） |
+| `op`, `threshold`, `enum_values` | 受限算子 `> >= < <= == != IN NOT_IN MISSING`，不做表达式求值。规则表达「命中即不良」——市值门槛写作 `total_mv < 2000000` |
+| `on_missing` | 取不到值时的处置 `VETO / REVIEW / SKIP`，必须等于指标键的默认值（I-30） |
+| `score_value` | 仅 `SCORE` 规则使用且 > 0；其余恒为 0 |
+| `industry_group` | `ALL` 或行业代码：`ALL` 对全部标的生效，否则只对 `industry_code` 相同的标的生效 |
+| `effective_from`, `enabled`, `note` | 生效日、版本内启停（停用也以新版本行表达）、设计理由 |
+
+当前规则集 v1 共 17 条，是代码常量 `DEFAULT_RULES`（`src/yafip/strategy/rules.py`）。**规则只随代码升级**：改规则 = 改 `DEFAULT_RULES` 并升 `RULE_VERSION`，`strategy.screen` 首次落库时自动写入规则表；没有改规则的端点或配置键。
+
+### `strategy_rule_hit` — 命中留痕
+
+| 字段 | 口径 |
+|---|---|
+| 唯一键 | `(rule_id, rule_version, scope, market, symbol, as_of_date)`：同一筛选日、同一规则、同一标的只有一行 |
+| `scope` | `universe`（候选池判定）/ `portfolio`（持仓 L1 复跑，只产告警） |
+| `outcome` | `VETO` / `REVIEW`；`SCORE` 不落本表 |
+| `as_of_date` | 筛选日 |
+| `detail` | 判定依据，如 `pledge_ratio=0.35 > 0.3`、`字段缺失：pledge_ratio` |
+| `evidence_ref` | 证据坐标 JSON（`metric_id` / `doc_ref`）；内置字段为空 |
+| `run_id` | 产生当前这条结论的筛选任务 ID（同筛选日重跑后结论变了会随之更新） |
+| `resolved`, `resolved_at` | 人工复核状态（0 = 未处理）。同筛选日重跑时命中集合被整体替换：处置与依据都没变的行原样保留；处置或依据变了的行（如旁路数据接入后由「字段缺失 → 转人工」变成「否决」）在同一行更新，复核状态按「更早一期有已复核且结论完全相同的同键命中」重新判定；本次未复现的行删除 |
+
+落库范围：`VETO` 全部落库——同层多规则全部留痕，便于回答「为什么被剔除」；`REVIEW` 只为走到最终池的标的落库。因此命中**条数 ≥ 涉及的标的数**（如 L2 里「市值不足且无日 K」的标的计 2 条）。
+
+### `strategy_pool_snapshot` — 候选池逐层快照
+
+| 字段 | 口径 |
+|---|---|
+| `run_id`, `layer`, `market`, `symbol` | 复合主键；`run_id` = 筛选任务 ID，一次运行一份，含 L0~L4 五层 |
+| `layer` | 该层规则执行后的存活集合：`L0` 全集 → `L1` → … → `L4` 最终池（逐层取交集，可重放漏斗） |
+| `score` | `SCORE` 规则累计得分（当前只有 L4 两条各 1 分）；只排序，不做准入 |
+| `reason` | 待复核原因列表，`规则号：原因` 以中文分号连接（旁路未接入时最终池每只 9 条「字段缺失」） |
+
+运行历史（最近运行、历史列表）从本表按 `run_id` 聚合推导，不依赖 `task` 表；`/api/system/cleanup` 清理超保留期的旧快照，始终保留最近一次。
+
+### `strategy_metric` — 旁路指标（财报 / 治理 / 事件 / 估值）
+
+由旁路管道产出、经校验后入库（整批成败，I-33）；内核不取数。产物格式与校验规则见 `docs/DATA_SOURCES.md` §6。
+
+| 字段 | 口径 |
+|---|---|
+| 唯一键 | `(market, symbol, metric_key, period, as_of_date, source, calc_version)` |
+| `period` | 报告期 / 窗口的规范键（如 `2026Q3` / `5Y` / `3Y`）；多值的事件类为事件标识 |
+| `value` / `text_value` | 数值型指标用 `value`，枚举 / 文本型用 `text_value`（同一行只填其一） |
+| `as_of_date` | 指标对应日期；取数只取 `<= 筛选日` 的行，不取未来数据 |
+| `source` | `external` / `tushare` / `llm`；同一指标多来源共存时按 `tushare > external > llm` 取一行 |
+| `doc_ref` | 原文坐标 JSON（文档 ID / 页 / 段落 / 引文） |
+| `confidence` | 抽取置信度；`llm` 来源低于 `strategy.llm_confidence_min`（默认 0.75）的值不否决、不加分，一律转人工 |
+| `calc_version` | 计算口径版本（`pe_pct_5y` 为 `pct-v1`，其余为空串）；换口径重算产生新行，旧口径的行保留但取数不认 |
+
+重复接入同一唯一键时更新取值与证据并保留 `id`（幂等）。读取口径：每个 `(symbol, metric_key)` 取筛选日前最新报告期一行，同期多来源按 `tushare > external > llm` 取一行；事件按 `strategy.event_valid_days`（默认 730 天，0 = 永久）过滤并聚合去重。
+
+### `strategy_position` / `strategy_decision` — 人工持仓与决策留痕（只由人工填报，I-28）
+
+- `strategy_position`：人工填报的持仓——`weight`（占总资产比例 0~1）、`layer`（core / watch）、`industry_code`、`invalid_condition`（失效条件），主键 `(market, symbol)`。筛选只读它做 L1 规则复跑并产出 `scope='portfolio'` 的告警，**不改持仓**。
+- `strategy_decision`：人工决策留痕——`scope`（candidate / portfolio）、`human_decision`（hold / add / reduce / exit / reject / defer）、`reason`、`invalid_condition`、`checklist_ver`、`hit_ids`（关联的命中 id，JSON 数组）。
+
+- `strategy_position`：`PUT /api/strategy/positions/{symbol}` 新增或覆盖（标的必须是元数据里的 CN_A 股票，ETF 等不接受）；`as_of_date` 是填报日（市场本地日期），`industry_code` 留空时取旁路指标 `industry_code` 的最新值。筛选只读它，不改它；持仓标的在下次筛选时用 L1 规则复跑，命中写进 `strategy_rule_hit`（`scope='portfolio'`）。
+- `strategy_decision`：`POST /api/strategy/decisions` 追加一行；`review_date` 默认今天（不得晚于今天），月度统计按它的年月分组；`checklist_ver` 是前端静态复核清单的版本号（当前 `checklist-v1`）；`hit_ids` 里的命中必须是同一标的、尚未复核的，随决策在同一事务内置为已复核。决策行只追加：任何地方都不更新、不删除。
+- 复核状态：`POST /hits/{id}/resolve`（幂等）与 `POST /hits/resolve`（必须带 `rule_id`）只改 `strategy_rule_hit.resolved / resolved_at`。同筛选日重跑时，处置与依据都没变的命中保留复核状态（I-29）。
+- 研究域的审计动作：`strategy.screen`、`strategy.screen.submit`、`strategy.ingest`、`strategy.ingest.submit`、`strategy.position.save`、`strategy.position.delete`、`strategy.decision`（每条决策恰好一行）、`strategy.hit.resolve`、`strategy.hit.resolve_batch`。
+
+### 指标键（`src/yafip/strategy/metrics.py` 的 `METRIC_SPECS`）
+
+| 指标键 | 单位 | 来源 | 规范 period | 取不到值时 | 说明 |
+|---|---|---|---|---|---|
+| `is_st` | 0/1 | 内置 | — | VETO | 名称以 `ST` / `*ST` 开头 |
+| `list_years` | 年 | 内置 | — | VETO | `(筛选日 − 上市日) / 365.25` |
+| `total_mv` | 万元 | 内置 | — | VETO | `instrument_metric.total_mv` 快照 |
+| `avg_amount_20d` | 千元 | 内置 | `20D` | VETO | `bar_daily` 最近 20 个交易日成交额均值；没有日 K 数据即缺失 |
+| `in_whitelist` | 0/1 | 内置 | — | SKIP | 仅参考列，不参与准入（I-31） |
+| `weight` / `position_layer` | 比率 / 枚举 | 内置（持仓） | — | SKIP | 仅持仓 scope 有意义 |
+| `deduct_np_5y_min` | 元 | 旁路 | `5Y` | REVIEW | 近 5 年扣非净利最小值 |
+| `roe_5y_mean` | 比率 | 旁路 | `5Y` | REVIEW | 5 年 ROE 均值 |
+| `ocf_np_ratio_3y` | 比率 | 旁路 | `3Y` | REVIEW | 经营现金流 / 净利，3 年均值 |
+| `deduct_ratio` | 比率 | 旁路 | `3Y` | REVIEW | 扣非 / 净利 |
+| `debt_ratio` | 比率 | 旁路 | — | REVIEW | 资产负债率 |
+| `fcf_div_cover` | 倍 | 旁路 | `3Y` | REVIEW | 自由现金流覆盖分红的倍数 |
+| `pledge_ratio` | 比率 | 旁路 | — | REVIEW | 股权质押比例 |
+| `goodwill_ratio` | 比率 | 旁路 | — | REVIEW | 商誉 / 净资产 |
+| `audit_opinion` | 枚举 | 旁路 | — | REVIEW | 最近一期审计意见（五类白名单） |
+| `event_type` | 枚举（多值） | 旁路 | 事件标识 | SKIP | 公告事件，每条一行；没有事件 = 没有行，不是缺数据 |
+| `pe_pct_5y` | 比率 | 旁路 | `5Y` | SKIP | PE-TTM 近 5 年历史分位（0~1），只排序；`calc_version=pct-v1` |
+| `industry_code` | 文本 | 旁路 | — | SKIP | 行业代码，`industry_group` 规则的匹配依据 |
+
+没有任何价格 / 涨跌幅 / 成交量类指标（I-28）。
+
+## 5. 已废弃表（不要再引用）
 
 `stock_basic` / `stock_daily` / `stock_adj_factor` / `fetch_progress` / `datasource_config` / `schedule` —— 均不再建表；覆盖事实以 `bar_daily` + staging + `sync_state` 为准（I-06/DO NOT 清单）。

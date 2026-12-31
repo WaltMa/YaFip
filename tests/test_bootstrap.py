@@ -21,7 +21,7 @@ def test_first_run_creates_fresh_empty_whitelist(tmp_path):
 
     db = open_db(tmp_path)
     try:
-        assert db.scalar("PRAGMA user_version") == 11
+        assert db.scalar("PRAGMA user_version") == 12
         assert db.scalar("SELECT COUNT(*) FROM whitelist_member") == 0
         assert db.scalar("SELECT COUNT(*) FROM bar_daily") == 0
         config = ConfigService(db)
@@ -65,7 +65,7 @@ def test_cli_prints_first_run_message_to_stdout_and_log(tmp_path, monkeypatch, c
     result = bootstrap.InitResult(
         "created",
         0,
-        "首次创建数据库：全新 schema（user_version=11），白名单为空",
+        "首次创建数据库：全新 schema（user_version=12），白名单为空",
     )
     monkeypatch.setattr(bootstrap, "initialize", lambda root: result)
 
