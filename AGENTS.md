@@ -60,7 +60,7 @@ src/yafip/
     handlers.py        # strategy.screen / strategy.ingest 常量 + handler 工厂（辅助任务，直连提交）
 web/                   # 零构建 UMD 前端（app.js + components/{ui,strategy}.js + pages/*.js + vendor/）
 tests/                 # pytest + frontend_smoke.js
-docs/                  # 本文档 + ARCHITECTURE + INVARIANTS + DATA_DICTIONARY + DATA_SOURCES + RUNBOOK + TESTING
+docs/                  # 本文档 + ARCHITECTURE + INVARIANTS + DATA_DICTIONARY + DATA_SOURCES + RUNBOOK + TESTING + specs/（SDD 规格，不进 git）
 data/                  # 运行时 DB/日志/staging（gitignore 根级锚定 /data/ /logs/，勿改动）
 ```
 
@@ -116,7 +116,7 @@ data/                  # 运行时 DB/日志/staging（gitignore 根级锚定 /d
 - 中文沟通；结论先行（完成情况 / 剩余问题 / 下一步）。
 - **技术问题直接修**（含文档矛盾）；仅个人偏好/口味类选择先向用户确认。
 - 大块交付后用户可能「自己先看看」——此时停止推进，简短收尾。
-- 功能（独立完整功能，小功能可豁免）开发必须走 SDD：`.comate/specs/{name}/doc.md → tasks.md → 逐任务执行 → summary.md`；每任务后跑 pytest，不许堆积未验证改动。该规则为开发协作约定，`.comate/specs/` 目前不纳入 git 版本管理（目录可能为空/缺失）；docs 不引用该目录，缺 spec 时以 `docs/INVARIANTS.md` 与代码为准。
+- 功能（独立完整功能，小功能可豁免）开发必须走 SDD（任何 agent，工具无关）：`docs/specs/{name}/doc.md → tasks.md → 逐任务执行 → summary.md`；每任务后跑 pytest，不许堆积未验证改动。`doc.md` 必须是完整自包含的方案文档（不依赖其他文档即可理解与执行），确需引用外部材料时新增同目录 `doc-ref.md` 登记；`tasks.md` 是活文档，执行中发现方案问题先在 `tasks.md` / `doc.md` 留痕再改代码，禁止代码与规格静默分叉。该规则为开发协作约定，`docs/specs/` 不纳入 git 版本管理（`.gitignore` 已锚定，目录可能为空/缺失）；docs 不引用该目录，缺 spec 时以 `docs/INVARIANTS.md` 与代码为准。
 - 交付前自查：pytest 全绿 + frontend_smoke 通过；CI 也在 PR 到 main 时执行同一组检查（且只接受从 dev 分支发起）。**版本管理由用户维护**：仓库中已有的 `.git/` 与 `.github/workflows/` 是用户设施；agent 不主动执行 git 写操作（commit/push/分支/reset 等），只读查询（status/diff/log）允许。
 
 ## 7. 文档索引
@@ -128,3 +128,4 @@ data/                  # 运行时 DB/日志/staging（gitignore 根级锚定 /d
 - `docs/DATA_SOURCES.md` — 数据源接口摸底与扩展指南（新增数据源先读它）；选股旁路指标产物的接入契约（§6）
 - `docs/RUNBOOK.md` — 排障手册（症状→诊断→处置；备份/恢复、限频惩罚、staging 异常）
 - `docs/TESTING.md` — 测试与验证指南（命令、夹具、加测写法、文档守卫）
+- `docs/specs/` — SDD 规格目录（不进 git）：每个功能任务一个子目录，含 `doc.md` / `tasks.md` / `summary.md`，可选 `doc-ref.md`；开工前先查有无相关先例
