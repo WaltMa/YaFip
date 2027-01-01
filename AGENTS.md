@@ -116,7 +116,7 @@ data/                  # 运行时 DB/日志/staging（gitignore 根级锚定 /d
 - 中文沟通；结论先行（完成情况 / 剩余问题 / 下一步）。
 - **技术问题直接修**（含文档矛盾）；仅个人偏好/口味类选择先向用户确认。
 - 大块交付后用户可能「自己先看看」——此时停止推进，简短收尾。
-- 功能（独立完整功能，小功能可豁免）开发必须走 SDD（任何 agent，工具无关）：`docs/specs/{name}/doc.md → tasks.md → 逐任务执行 → summary.md`；每任务后跑 pytest，不许堆积未验证改动。`doc.md` 必须是完整自包含的方案文档（不依赖外部文档即可开发）：外部材料的依赖内容直接并入 `doc.md`，纯背景性材料在引用处标注状态（仓库外 / 无内容依赖），原则上不设 `doc-ref.md`，仅当材料无法并入且确需登记时才例外新增；`tasks.md` 是活文档，执行中发现方案问题先在 `tasks.md` / `doc.md` 留痕再改代码，禁止代码与规格静默分叉。该规则为开发协作约定，`docs/specs/` 不纳入 git 版本管理（`.gitignore` 已锚定，目录可能为空/缺失）；docs 不引用该目录，缺 spec 时以 `docs/INVARIANTS.md` 与代码为准。
+- 功能（独立完整功能，小功能可豁免）开发必须走 SDD（Spec-Driven Development，任何 agent，工具无关）：`docs/specs/{name}/doc.md → tasks.md → 逐任务执行 → summary.md`；每任务后跑 pytest，不许堆积未验证改动。`doc.md` 必须是完整自包含的方案文档（不依赖外部文档即可开发）：外部材料的依赖内容直接并入 `doc.md`，纯背景性材料在引用处标注状态（仓库外 / 无内容依赖），原则上不设 `doc-ref.md`，仅当材料无法并入且确需登记时才例外新增；`tasks.md` 是活文档，执行中发现方案问题先在 `tasks.md` / `doc.md` 留痕再改代码，禁止代码与规格静默分叉。该规则为开发协作约定，`docs/specs/` 不纳入 git 版本管理（`.gitignore` 已锚定，目录可能为空/缺失）；docs 不引用该目录，缺 spec 时以 `docs/INVARIANTS.md` 与代码为准。
 - 交付前自查：pytest 全绿 + frontend_smoke 通过；CI 也在 PR 到 main 时执行同一组检查（且只接受从 dev 分支发起）。**版本管理由用户维护**：仓库中已有的 `.git/` 与 `.github/workflows/` 是用户设施；agent 不主动执行 git 写操作（commit/push/分支/reset 等），只读查询（status/diff/log）允许。
 
 ## 7. 文档索引
