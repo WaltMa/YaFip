@@ -130,7 +130,7 @@
                     run(
                       "清理历史记录",
                       "/system/cleanup",
-                      "将按 task.retention_days 删除终态任务与日志，并清理已处置质量问题和旧白名单 scope，不影响行情数据。"
+                      "将按 task.retention_days 删除终态任务与日志，并清理已处置质量问题、旧的选股运行快照（保留最近一次）和旧白名单 scope，不影响行情数据。"
                     );
                   }}
                 >

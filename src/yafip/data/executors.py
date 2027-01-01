@@ -9,11 +9,27 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
 from yafip.data.market import MARKET_CN_A, MARKET_HK, MARKET_US, validate_symbol
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def ensure_iso_date(value: Any, key: str) -> str:
+    """日期参数必须是严格补零的 YYYY-MM-DD（fetcher 按 ISO 字典序比较）。"""
+    text = str(value)
+    if not _ISO_DATE_RE.match(text):
+        raise ExecutorError(f"参数 {key} 必须是 YYYY-MM-DD（补零），收到：{text}")
+    try:
+        datetime.strptime(text, "%Y-%m-%d")
+    except ValueError:
+        raise ExecutorError(f"参数 {key} 必须是合法日期 YYYY-MM-DD，收到：{text}") from None
+    return text
+
 
 TASK_TYPES: tuple[str, ...] = (
     "meta.sync_all",
@@ -23,13 +39,19 @@ TASK_TYPES: tuple[str, ...] = (
     "bars.range",
 )
 
-# 任务类型中文名（表单 / 展示用）
+# 任务类型中文名（表单 / 展示用的唯一来源）：「任务提交」下拉、执行器标题，以及任务列表 / 详情 /
+# 概览最近任务行上的 task_type_label 都取自这里。含不经注册中心的辅助任务（ARCHITECTURE §3.1）；
+# 新增任务类型必须在此登记，任务列表页的类型筛选选项须与本表逐项一致（test_api_executors 守卫）。
 TASK_TYPE_LABELS: dict[str, str] = {
     "meta.sync_all": "元数据全量同步",
     "meta.sync_symbols": "指定标的元数据同步",
     "whitelist.update": "白名单更新",
     "bars.incremental": "日K增量同步",
     "bars.range": "日K指定区间同步",
+    "quality.scan": "质量扫描",
+    "derived.rebuild": "派生数据重建",
+    "strategy.screen": "选股策略筛选",
+    "strategy.ingest": "旁路指标接入",
 }
 
 
@@ -83,7 +105,7 @@ def _schema_whitelist_rule() -> dict:
         },
         "value": {
             "key": "value", "label": "门槛（万元）", "type": "number", "required": True,
-            "min": 1, "default": 500000, "help": "如 100 亿 = 1000000 万元",
+            "min": 1, "default": 2000000, "help": "如 100 亿 = 1000000 万元",
         },
     }
 
@@ -183,15 +205,13 @@ class ExecutorRegistry:
                 if meta.get("max") is not None and value > meta["max"]:
                     raise ExecutorError(f"参数 {key} 不能大于 {meta['max']}")
             elif _type == "date":
-                text = str(value)
-                try:
-                    datetime.strptime(text, "%Y-%m-%d")
-                except ValueError:
-                    raise ExecutorError(f"参数 {key} 必须是合法日期 YYYY-MM-DD，收到：{text}") from None
+                ensure_iso_date(value, key)
             elif _type == "enum":
                 if value not in meta.get("options", []):
                     raise ExecutorError(f"参数 {key} 取值应为 {'/'.join(meta['options'])}，收到：{value}")
             elif _type == "symbol_list":
+                if not isinstance(value, (list, tuple)):
+                    raise ExecutorError(f"参数 {key} 必须是标的列表，收到：{value}")
                 for symbol in value:
                     try:
                         validate_symbol(market, str(symbol))

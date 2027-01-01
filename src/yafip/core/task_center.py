@@ -5,7 +5,7 @@
 
 CPU 与并发限流完整实现——
 - 全局并发上限（默认 10），超出保持 PENDING 排队，不占用工作线程；
-- 单任务占空比节流：每工作单元后按 process_time() 计量 CPU，sleep = cpu × (1/budget − 1)，
+- 单任务占空比节流：每工作单元后按 thread_time() 计量 CPU，sleep = cpu × (1/budget − 1)，
   IO 等待不计入；验证口径 60s 采样 CPU 时间/墙钟 ≤ budget 核；
 - 全局预算分摊：per_task_budget = min(cpu_ratio, cpu_budget_ratio / active_tasks)，
   防止 1 核机器被并发任务打满；
@@ -19,7 +19,7 @@ import time
 import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from yafip.core.cancel_token import CancelToken, TaskCancelled
@@ -72,9 +72,6 @@ class TaskSpec:
     handler: str
     lock_key: str                       # (task_type, market) 派生
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
 
 @dataclass
 class TaskContext:
@@ -85,7 +82,7 @@ class TaskContext:
     _cpu_last: float = field(default=0.0, repr=False)
 
     def __post_init__(self) -> None:
-        self._cpu_last = time.process_time()
+        self._cpu_last = time.thread_time()
 
     # -- 取消 ---------------------------------------------------------------
     @property
@@ -98,7 +95,7 @@ class TaskContext:
 
     def _throttle(self) -> None:
         """占空比节流：按本工作单元 CPU 时间让出 CPU 份额（IO 等待不计入）。"""
-        now = time.process_time()
+        now = time.thread_time()
         elapsed_cpu = now - self._cpu_last
         self._cpu_last = now
         budget = self.center.current_budget()
@@ -123,10 +120,14 @@ class TaskCenter:
         sse: SSEBroker,
         max_workers: int = 2,  # 弃用：并发由 task.max_concurrency（信号量）控制，本参数仅兼容旧调用
         config: Any = None,
+        success_hooks: list[Callable[[str], None]] | None = None,
     ):
         self.db = db
         self.sse = sse
         self.config = config
+        # 任务成功落库后的回调（如清理已完成任务的 staging 过程文件）。
+        # 仅在状态守卫 UPDATE 真实生效时触发，避免 kill 竞态误清；回调异常不影响任务成功。
+        self.success_hooks: list[Callable[[str], None]] = list(success_hooks or [])
         self.max_concurrency = (
             config.get_int("task.max_concurrency", MAX_CONCURRENT_TASKS)
             if config is not None
@@ -158,10 +159,19 @@ class TaskCenter:
 
     # -- 预算分摊 -----------------------------------------------------------
     def current_budget(self) -> float:
-        """per_task_budget = min(cpu_ratio, cpu_budget_ratio / active_tasks)。"""
+        """per_task_budget = min(cpu_ratio, cpu_budget_ratio / active_tasks)。
+
+        两个比率动态读 config（内存缓存）：系统设置保存后运行中任务即时生效，
+        不必重启（max_concurrency 涉及信号量/线程池仍需重启）。
+        """
         with self._lock:
             active = max(1, self._active)
-        return min(self.cpu_ratio, self.cpu_budget_ratio / active)
+        cpu_ratio = self.cpu_ratio
+        budget_ratio = self.cpu_budget_ratio
+        if self.config is not None:
+            cpu_ratio = self.config.get_float("task.cpu_ratio", TASK_CPU_RATIO)
+            budget_ratio = self.config.get_float("task.cpu_budget_ratio", GLOBAL_CPU_BUDGET_RATIO)
+        return min(cpu_ratio, budget_ratio / active)
 
     # -- 注册 ---------------------------------------------------------------
     def register(self, name: str, handler: Callable[[TaskContext, dict], Any]) -> None:
@@ -233,10 +243,14 @@ class TaskCenter:
         try:
             self._publish(task_id)
             self.append_log(task_id, "INFO", f"任务已提交：{spec.task_type}/{spec.executor}")
-            if not self._try_start(task_id, spec.handler, spec.params):
-                self.append_log(task_id, "INFO", "任务排队中（并发已达上限）")
-                with self._lock:
+            # 抢槽失败与入队必须原子：否则最后一个运行任务可能恰好在这两步之间
+            # release + _pump_waiting（队列为空），本任务再入队后就永远没人启动。
+            with self._lock:
+                started = self._try_start(task_id, spec.handler, spec.params)
+                if not started:
                     self._waiting.append(task_id)
+            if not started:
+                self.append_log(task_id, "INFO", "任务排队中（并发已达上限）")
         except Exception as exc:  # noqa: BLE001 - 编排失败不留下幽灵任务
             # PENDING 已落库但 publish/log/start 异常：清 token 并把任务落终态，
             # 否则该 lock_key 被永久占用，后续同类型任务全部冲突
@@ -259,7 +273,12 @@ class TaskCenter:
         """获取并发许可后启动；失败返回 False（任务进入排队）。"""
         if not self._semaphore.acquire(blocking=False):
             return False
-        self._executor.submit(self._run, task_id, handler, params)
+        try:
+            self._executor.submit(self._run, task_id, handler, params)
+        except Exception:
+            # submit 失败（如线程池已关闭）必须归还许可，否则并发槽位永久泄漏
+            self._semaphore.release()
+            raise
         return True
 
     def _pump_waiting(self) -> None:
@@ -369,7 +388,7 @@ class TaskCenter:
         values.append(task_id)
         # 状态守卫：只允许从非终态转移，防止 shutdown/kill 落终态后，
         # 运行线程的迟到 SUCCESS/FAILED 覆盖（互斥失效）
-        self.db.execute(
+        changed = self.db.execute(
             f"UPDATE task SET {', '.join(sets)} WHERE id=? AND status IN ('PENDING','RUNNING','STOPPING')",
             values,
         )
@@ -378,6 +397,13 @@ class TaskCenter:
         elif status == "FAILED":
             self.append_log(task_id, "ERROR", (error or "任务失败")[:1000])
         self._publish(task_id)
+        # 成功且状态确实从活跃态落库：触发清理回调（失败/kill 不清理，保留断点续传）
+        if status == "SUCCESS" and changed:
+            for hook in self.success_hooks:
+                try:
+                    hook(task_id)
+                except Exception as exc:  # noqa: BLE001 - 清理失败不得改变任务成功状态
+                    self.append_log(task_id, "WARN", f"成功后清理失败：{type(exc).__name__}: {exc}")
 
     # -- 进度 / 日志 --------------------------------------------------------
     def update_progress(
@@ -397,7 +423,12 @@ class TaskCenter:
             sets.append("message=?")
             values.append(message)
         values.append(task_id)
-        self.db.execute(f"UPDATE task SET {', '.join(sets)} WHERE id=?", values)
+        # 终态守卫：kill/shutdown 落终态后，handler 线程迟到的进度不得把
+        # stage/message 覆盖回「执行中」（否则前端状态与进度自相矛盾）
+        self.db.execute(
+            f"UPDATE task SET {', '.join(sets)} WHERE id=? AND status IN ('PENDING','RUNNING','STOPPING')",
+            values,
+        )
         self._publish(task_id)
 
     def append_log(self, task_id: str, level: str, message: str) -> None:
@@ -427,11 +458,14 @@ class TaskCenter:
         executor: str | None = None,
         market: str | None = None,
         keyword: str | None = None,
+        keyword_task_types: list[str] | None = None,
         start: str | None = None,
         end: str | None = None,
         page: int = 1,
         page_size: int = 20,
     ) -> tuple[list[dict], int]:
+        """keyword_task_types：关键词额外按这些 task_type 命中（与模糊匹配 OR）。
+        界面显示的是类型中文名，按中文名搜索时由路由层翻译成 task_type 列表传入；core 不认识展示名。"""
         where: list[str] = []
         params: list[Any] = []
         if status:
@@ -451,9 +485,14 @@ class TaskCenter:
             where.append("market=?")
             params.append(market)
         if keyword:
-            where.append("(id LIKE ? OR stage LIKE ? OR message LIKE ? OR task_type LIKE ?)")
             like = f"%{keyword}%"
-            params.extend([like, like, like, like])
+            clauses = ["id LIKE ?", "stage LIKE ?", "message LIKE ?", "task_type LIKE ?"]
+            params.extend([like] * len(clauses))
+            matched = [task_type for task_type in (keyword_task_types or []) if task_type]
+            if matched:
+                clauses.append(f"task_type IN ({','.join('?' for _ in matched)})")
+                params.extend(matched)
+            where.append("(" + " OR ".join(clauses) + ")")
         if start:
             where.append("created_at >= ?")
             params.append(start)
@@ -628,24 +667,35 @@ class TaskCenter:
                 continue
         return killed
 
-    def shutdown(self, wait_timeout: float = 0.0) -> None:
-        """关闭线程池；把残留 PENDING/RUNNING 统一落终态（FAILED）。
+    def inflight_count(self) -> int:
+        """仍在任务线程里执行的工作数（内存计数）。
 
-        - 先取消未启动的 future；wait_timeout>0 时等运行中任务结束（有界）；
-        - 超时/直接调用时把残留 PENDING/RUNNING 标记 FAILED，避免 Ctrl+C 后
-          排队任务永远 PENDING 占着 lock_key。
+        比任务状态更严格：状态落成终态后，线程还要写完成日志、发事件、跑成功回调
+        （如清理 staging 过程文件），这些做完之前都算在内。
+        """
+        with self._lock:
+            return self._active
+
+    def shutdown(self, wait_timeout: float = 0.0) -> None:
+        """关闭线程池；把残留 PENDING/RUNNING/STOPPING 统一落终态（FAILED）。
+
+        - 先取消未启动的 future；wait_timeout>0 时等运行中任务结束（有界）——
+          等的是工作线程真正退出任务，而不只是状态变成终态：状态落库后线程还在收尾
+          （完成日志 / 事件 / 成功回调），此时调用方接着关闭数据库连接，不能拆在它脚下；
+        - 超时/直接调用时把残留活跃任务标记 FAILED（含 STOPPING：kill 后 handler
+          仍卡在 IO 的任务），避免 Ctrl+C 后任务永远占着 lock_key。
         """
         self._executor.shutdown(wait=False, cancel_futures=True)
         if wait_timeout and wait_timeout > 0:
             deadline = time.monotonic() + wait_timeout
             while time.monotonic() < deadline:
-                if self.active_count() == 0:
+                if self.active_count() == 0 and self.inflight_count() == 0:
                     break
-                time.sleep(0.2)
+                time.sleep(0.05)
         self.db.execute(
             """
             UPDATE task SET status='FAILED', error=?, finished_at=?, stage='中断'
-            WHERE status IN ('PENDING','RUNNING')
+            WHERE status IN ('PENDING','RUNNING','STOPPING')
             """,
             ("服务关闭导致中断，可重跑（断点会自动续传）", now_iso()),
         )

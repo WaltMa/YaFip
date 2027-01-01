@@ -22,6 +22,12 @@ class MemberBody(BaseModel):
     reason: str | None = None
 
 
+class EtfImportBody(BaseModel):
+    market: str | None = None
+    symbols: list[str] = []
+    reason: str | None = None
+
+
 @router.get("/config")
 def get_config(request: Request, market: str | None = None):
     ctx = get_ctx(request)
@@ -76,6 +82,22 @@ def add_member(body: MemberBody, request: Request):
         raise ApiError("symbol 不能为空", "5001", 400)
     member = ctx.whitelist.add_member(market, symbol, reason=body.reason)
     return ok(member)
+
+
+@router.get("/etf-catalog")
+def get_etf_catalog(request: Request, market: str = MARKET_CN_A):
+    """精选 ETF 清单：每只的分类/主题、名称、能否导入、是否已在白名单、历史是否已回填。"""
+    ctx = get_ctx(request)
+    return ok(ctx.whitelist.etf_catalog(market))
+
+
+@router.post("/etf-catalog/import")
+def import_etf_catalog(body: EtfImportBody, request: Request):
+    """把选中的精选 ETF 加入白名单（逐只走手工新增的门禁与审计）；
+    返回 added / existed / invalid，invalid 带原因，前端必须明确展示。"""
+    ctx = get_ctx(request)
+    market = str(body.market or MARKET_CN_A)
+    return ok(ctx.whitelist.import_etf(body.symbols, market=market, reason=body.reason))
 
 
 @router.put("/members/{symbol}")

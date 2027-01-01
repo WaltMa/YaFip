@@ -11,6 +11,7 @@ from yafip.core.sse import SSEBroker
 from yafip.core.task_center import TaskCenter
 from yafip.data.akshare_source import AkshareSource
 from yafip.data.base import DataSource
+from yafip.data.derived.service import DerivedService
 from yafip.data.executors import ExecutorRegistry
 from yafip.data.fetcher import Fetcher
 from yafip.data.quality import QualityService
@@ -18,6 +19,7 @@ from yafip.data.repository import Repository
 from yafip.data.service import DataService
 from yafip.data.staging import StagingStore
 from yafip.data.whitelist import WhitelistService
+from yafip.strategy.service import StrategyService
 
 
 @dataclass
@@ -37,3 +39,5 @@ class AppContext:
     data: DataService
     executors: ExecutorRegistry
     staging: StagingStore
+    derived: DerivedService
+    strategy: StrategyService

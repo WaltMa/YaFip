@@ -35,3 +35,16 @@ def test_dns_rebinding_host_rejected(tmp_path):
         # 非回环 Host 一律拒绝（即使 Origin 匹配）
         fake = {"Host": "testserver", "Origin": "http://testserver"}
         assert client.put("/api/config", json={"values": {}}, headers=fake).status_code == 403
+
+
+def test_ipv6_loopback_host_allowed(tmp_path):
+    """标准格式 [::1]:port 必须放行；畸形 IPv6 Host 必须拒绝。"""
+    app = create_app(tmp_path)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        # 同源 IPv6 回环请求应通过 Host 守卫，走到业务校验层返回 400（空配置）
+        headers = {"Host": "[::1]:8203", "Origin": "http://[::1]:8203"}
+        resp = client.put("/api/config", json={"values": {}}, headers=headers)
+        assert resp.status_code == 400, resp.text
+        # 未闭合的 [ 解析失败 → 403
+        malformed = {"Host": "[::1", "Origin": "http://[::1"}
+        assert client.put("/api/config", json={"values": {}}, headers=malformed).status_code == 403

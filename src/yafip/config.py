@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import re
 import threading
 from datetime import datetime
 from typing import Any, Callable
@@ -19,16 +20,23 @@ DEFAULTS: dict[str, str] = {
     "fetch.meta_rpm": "1",
     "fetch.timeout_sec": "15",
     "fetch.retry_max": "3",
-    "data.start_date": "2010-01-01",
+    "data.start_date": "2003-12-01",
     "whitelist.metric": "total_mv",
-    "whitelist.threshold_wan": "500000.0",
+    "whitelist.threshold_wan": "2000000.0",
     "staging.retention_days": "30",
     "task.retention_days": "90",
     "sse.heartbeat_sec": "15",
+    # 选股策略子系统（研究域）：旁路指标接入与人工复核的运行参数
+    "strategy.ingest_max_rows": "200000",
+    "strategy.llm_confidence_min": "0.75",
+    "strategy.pool_top_n": "50",
+    "strategy.ingest_dir": "data/research/ingest",
+    "strategy.event_valid_days": "730",
 }
 
-# CPU 并发限流键已落地（DEFAULTS + VALIDATORS），
-# 界面「系统设置」可见可配；优先级「真实环境变量 > .env > 界面配置」。
+# CPU 并发限流键已落地（DEFAULTS + VALIDATORS），界面「系统设置」可见可配。
+# 注意：这些业务配置只从 app_config 读取，没有环境变量覆盖；
+# 仅端口/根目录/env 文件路径支持 YAFIP_PORT、YAFIP_HOME、YAFIP_ENV_FILE（见 runtime.py）。
 
 # 2026-11 起默认端口由 8765 调整为 8203，启动时自动迁移旧默认值（一次性）
 LEGACY_SERVER_PORT = "8765"
@@ -95,6 +103,18 @@ def _require_iso_date(key: str, value: Any) -> None:
         raise ConfigError(f"{key} 必须是 YYYY-MM-DD 日期，收到：{value}") from None
 
 
+def _require_rel_path(key: str, value: Any) -> None:
+    """项目根下的相对路径：非空、不是绝对路径、不含 `..`（否则可指向根目录之外）。"""
+    text = str(value).strip()
+    parts = [part for part in re.split(r"[\\/]+", text) if part]
+    if not text or not parts:
+        raise ConfigError(f"{key} 必须是非空的相对路径，收到：{value}")
+    if re.match(r"^([A-Za-z]:|[\\/])", text):
+        raise ConfigError(f"{key} 必须是项目根下的相对路径（不能是绝对路径），收到：{value}")
+    if ".." in parts or "\x00" in text:
+        raise ConfigError(f"{key} 不能包含 ..，收到：{value}")
+
+
 # 写入校验：防止 0 值触发 SSE 死循环（heartbeat_sec=0 → wait_for 立即超时）、
 # 非法端口/负数并发等让服务进入不可用状态。未列出的 key 不做值校验。
 VALIDATORS: dict[str, Callable[[Any], None]] = {
@@ -112,6 +132,11 @@ VALIDATORS: dict[str, Callable[[Any], None]] = {
     "sse.heartbeat_sec": lambda v: _require_int("sse.heartbeat_sec", v, 1, 3600),
     "data.start_date": lambda v: _require_iso_date("data.start_date", v),
     "whitelist.threshold_wan": lambda v: _require_float("whitelist.threshold_wan", v, 0.0, None),
+    "strategy.ingest_max_rows": lambda v: _require_int("strategy.ingest_max_rows", v, 1, 1_000_000),
+    "strategy.llm_confidence_min": lambda v: _require_float("strategy.llm_confidence_min", v, 0.0, 1.0),
+    "strategy.pool_top_n": lambda v: _require_int("strategy.pool_top_n", v, 1, 1000),
+    "strategy.ingest_dir": lambda v: _require_rel_path("strategy.ingest_dir", v),
+    "strategy.event_valid_days": lambda v: _require_int("strategy.event_valid_days", v, 0, 36500),
 }
 
 
@@ -170,14 +195,18 @@ class ConfigService:
     def get_int(self, key: str, default: int = 0) -> int:
         try:
             return int(float(str(self.get(key, str(default)))))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError：int(float("inf"))——绕过 API 的毒值（直改库/旧库残留）
+            # 不允许让服务启动崩溃，回退默认值
             return default
 
     def get_float(self, key: str, default: float = 0.0) -> float:
         try:
-            return float(str(self.get(key, str(default))))
-        except (TypeError, ValueError):
+            value = float(str(self.get(key, str(default))))
+        except (TypeError, ValueError, OverflowError):
             return default
+        # inf/nan 同理：读取侧兜底回默认值（I-19 写入侧已拒，此处防绕过路径）
+        return value if math.isfinite(value) else default
 
     def get_bool(self, key: str, default: bool = False) -> bool:
         value = self.get(key, None)

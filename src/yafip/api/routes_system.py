@@ -87,6 +87,15 @@ def stop_service(request: Request, force: bool = False):
 @router.post("/system/vacuum")
 def vacuum(request: Request):
     ctx = get_ctx(request)
+    # VACUUM 需要独占访问：运行中任务持有写事务时会互抢写锁
+    # （任务报 database is locked 或 vacuum 500），先检查活跃任务
+    active = ctx.tasks.active_count()
+    if active:
+        raise ApiError(
+            f"有 {active} 个运行中/排队任务，VACUUM 需要独占数据库；请等待任务结束或先停止任务",
+            "9999",
+            409,
+        )
     before = ctx.db.file_size()
     ctx.db.vacuum()
     after = ctx.db.file_size()
@@ -96,7 +105,7 @@ def vacuum(request: Request):
 
 @router.post("/system/cleanup")
 def cleanup(request: Request):
-    """按 task.retention_days 清理终态任务、已处置质量问题与旧白名单 scope。"""
+    """按 task.retention_days 清理终态任务、已处置质量问题、旧选股运行快照与旧白名单 scope。"""
     ctx = get_ctx(request)
     days = ctx.config.get_int("task.retention_days", 90)
     cutoff = (datetime.now() - timedelta(days=max(1, days))).strftime("%Y-%m-%dT%H:%M:%S")
@@ -132,10 +141,18 @@ def cleanup(request: Request):
 
     quality_deleted = ctx.repo.cleanup_resolved_issues(cutoff)
 
+    # 选股运行快照按同一保留期清理；最近一次运行始终保留（概览页依赖它）
+    strategy_deleted = ctx.strategy.prune_snapshots(cutoff)
+
+    # 审计日志按同一保留期清理（否则只增不减：每次提交/操作都写一行）
+    audit_deleted = ctx.db.execute("DELETE FROM audit_log WHERE ts < ?", (cutoff,))
+
     # staging 保留策略清理（水位覆盖 / retention_days 兜底）
     watermarks = {
         str(row["market"]): row["last_trade_date"]
-        for row in ctx.db.query("SELECT market, last_trade_date FROM sync_state")
+        for row in ctx.db.query(
+            "SELECT market, last_trade_date FROM sync_state WHERE dataset='bars' AND scope='WHITELIST'"
+        )
     }
     staging_deleted = ctx.staging.cleanup(
         ctx.config.get_int("staging.retention_days", 30), watermarks
@@ -144,7 +161,7 @@ def cleanup(request: Request):
     ctx.audit.write(
         "system.cleanup",
         f"before={cutoff}",
-        f"tasks={len(ids)} quality={quality_deleted} staging={staging_deleted}",
+        f"tasks={len(ids)} quality={quality_deleted} strategy_snapshots={strategy_deleted} staging={staging_deleted} audit={audit_deleted}",
     )
     return ok(
         {
@@ -152,7 +169,9 @@ def cleanup(request: Request):
             "deleted": len(ids),
             "deleted_tasks": len(ids),
             "deleted_quality": quality_deleted,
+            "deleted_strategy_snapshots": strategy_deleted,
             "deleted_staging": staging_deleted,
+            "deleted_audit": audit_deleted,
         }
     )
 

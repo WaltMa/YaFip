@@ -9,6 +9,7 @@ from yafip.data.market import (
     MarketError,
     display_symbol,
     infer_asset_type,
+    infer_exchange,
     market_of_symbol,
     normalize_symbol,
     validate_symbol,
@@ -111,3 +112,42 @@ def test_infer_asset_type_hk_us_default_stock():
     assert infer_asset_type(MARKET_US, "AAPL") == "STOCK"
     assert infer_asset_type(MARKET_US, "QQQ") == "STOCK"  # ETF 待源提供类型
     assert infer_asset_type(MARKET_US, "^VIX") == "STOCK"
+
+
+def test_validate_us_rejects_cross_market_suffix():
+    """US 正则过宽会放行 600519.SH / 00700.HK（串市场代码入白名单后永远同步失败），
+    validate_symbol 必须显式拒绝；含点的合法 ticker（BRK.B）不受影响。"""
+    import pytest as _pytest
+
+    from yafip.data.market import MARKET_US, MarketError, validate_symbol
+
+    with _pytest.raises(MarketError):
+        validate_symbol(MARKET_US, "600519.SH")
+    with _pytest.raises(MarketError):
+        validate_symbol(MARKET_US, "00700.HK")
+    assert validate_symbol(MARKET_US, "BRK.B") == "BRK.B"
+    assert validate_symbol(MARKET_US, "^VIX") == "^VIX"
+
+
+def test_infer_exchange():
+    """源未提供 exchange 时的兜底（tushare stock_basic 不带该列）。"""
+    assert infer_exchange(MARKET_CN_A, "600519.SH") == "SSE"
+    assert infer_exchange(MARKET_CN_A, "000001.SZ") == "SZSE"
+    assert infer_exchange(MARKET_CN_A, "920001.BJ") == "BSE"
+    assert infer_exchange(MARKET_HK, "00700.HK") == "SEHK"
+    # US 多交易所无法由代码判定
+    assert infer_exchange(MARKET_US, "AAPL") is None
+    with pytest.raises(MarketError):
+        infer_exchange("JP", "7203.T")
+
+
+def test_price_digits_by_asset_type():
+    """价格显示小数位：ETF 3 位（如 1.234），其余 2 位。只影响展示，数值本身不舍入。"""
+    from yafip.data.market import price_digits
+
+    assert price_digits("ETF") == 3
+    assert price_digits("etf") == 3
+    assert price_digits("STOCK") == 2
+    assert price_digits("INDEX") == 2
+    assert price_digits(None) == 2
+    assert price_digits("") == 2

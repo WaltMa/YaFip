@@ -21,9 +21,11 @@ from yafip import __version__, runtime
 from yafip.api import (
     routes_dataquery,
     routes_datasource,
+    routes_derived,
     routes_executors,
     routes_fetch,
     routes_overview,
+    routes_strategy,
     routes_system,
     routes_task,
     routes_whitelist,
@@ -37,6 +39,8 @@ from yafip.core.lifecycle import GracefulStop
 from yafip.core.sse import SSEBroker
 from yafip.core.task_center import TaskCenter
 from yafip.data.akshare_source import AkshareSource
+from yafip.data.derived.repository import DerivedRepository
+from yafip.data.derived.service import DerivedService
 from yafip.data.executors import build_default_registry
 from yafip.data.fetcher import Fetcher
 from yafip.data.quality import QualityService
@@ -46,6 +50,8 @@ from yafip.data.staging import StagingStore
 from yafip.data.tasks.handlers import build_task_handlers
 from yafip.data.tushare_source import TushareSource
 from yafip.data.whitelist import WhitelistService
+from yafip.strategy.handlers import HANDLER_INGEST, HANDLER_SCREEN, make_ingest_handler, make_screen_handler
+from yafip.strategy.service import StrategyService
 
 logger = logging.getLogger("yafip")
 
@@ -86,16 +92,25 @@ def build_context(root: Path) -> AppContext:
     tasks = TaskCenter(db, sse, config=config)
     audit = AuditService(db)
     source = TushareSource(repo, config)
-    akshare_source = AkshareSource()
-    whitelist = WhitelistService(db, repo, config, audit, source)
+    akshare_source = AkshareSource(config)
+    whitelist = WhitelistService(db, repo, config, audit)
 
     staging = StagingStore(root, db, repo, AuditService(db))
+    # 任务成功后自动清理过程文件：保留失败/杀死任务的暂存供断点续传，
+    # incremental applied 等水位覆盖后才删（I-10 / I-12）
+    tasks.success_hooks.append(
+        lambda task_id: staging.cleanup_succeeded(
+            config.get_int("staging.retention_days", 30)
+        )
+    )
     fetcher = Fetcher(db, repo, config, source, whitelist, staging)
     ak_fetcher = Fetcher(db, repo, config, akshare_source, whitelist, staging)
     quality = QualityService(db, repo, config, whitelist)
+    # 派生层：复权/聚合/指标的读写与 derived.rebuild 任务
+    derived = DerivedService(db, DerivedRepository(db), audit)
     executors = build_default_registry()
     data_service = DataService(tasks, executors, config)
-    register_handlers(tasks, fetcher, whitelist, quality)
+    register_handlers(tasks, fetcher, whitelist, quality, derived)
     # /：任务 handler 按执行器注册表驱动（tushare A股 + akshare 港美股）
     for name, fn in build_task_handlers(
         config=config, repo=repo, source=source, staging=staging,
@@ -103,6 +118,12 @@ def build_context(root: Path) -> AppContext:
         akshare_source=akshare_source, akshare_fetcher=ak_fetcher,
     ).items():
         tasks.register(name, fn)
+
+    # 研究域：选股策略（辅助任务，直连提交，人工触发）。构造期不写库：
+    # 规则种子在首次 strategy.screen 运行时写入；原始层与派生层写入路径零改动。
+    strategy = StrategyService(root, db, repo, config, audit, tasks)
+    tasks.register(HANDLER_SCREEN, make_screen_handler(strategy))
+    tasks.register(HANDLER_INGEST, make_ingest_handler(strategy))
 
     # 启动恢复：RUNNING/STOPPING -> FAILED（可重跑，断点保留）
     recovered = tasks.recover()
@@ -126,6 +147,8 @@ def build_context(root: Path) -> AppContext:
         data=data_service,
         executors=executors,
         staging=staging,
+        derived=derived,
+        strategy=strategy,
     )
 
 
@@ -136,8 +159,13 @@ def _hostname_allowed(host: str | None) -> bool:
     """Host 白名单：仅本机回环地址（防 DNS rebinding 攻击）。"""
     if not host:
         return False
-    hostname = host.split(":")[0].strip("[]").lower()
-    return hostname in ALLOWED_HOSTNAMES
+    try:
+        # 标准 IPv6 Host 形如 [::1]:8203，必须走 URL 解析；
+        # split(":")[0] 会截成空串，导致白名单里的 ::1 永远匹配不上。
+        hostname = urlsplit("//" + host).hostname
+    except ValueError:  # 畸形 Host（如未闭合的 [::1）
+        return False
+    return (hostname or "").lower() in ALLOWED_HOSTNAMES
 
 
 def _origin_matches_host(origin: str, host: str) -> bool:
@@ -208,6 +236,8 @@ def create_app(root: Path) -> FastAPI:
         routes_executors,
         routes_task,
         routes_system,
+        routes_derived,
+        routes_strategy,
     ):
         app.include_router(module.router)
 

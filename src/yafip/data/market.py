@@ -30,6 +30,8 @@ _CN_A_RE = re.compile(r"^\d{6}\.(SH|SZ|BJ)$")
 _HK_RE = re.compile(r"^\d{4,6}\.HK$")
 # 美股：字母/数字/点（ticker），VIX 用 ^VIX 前缀形式
 _US_RE = re.compile(r"^[A-Z0-9.\-^]{1,10}$")
+# 串市场形态（600519.SH / 00700.HK）：US 正则过宽会放行，validate_symbol 显式拒绝
+_CROSS_MARKET_SUFFIX_RE = re.compile(r"^[A-Z0-9]{1,6}\.(SH|SZ|BJ|HK)$")
 
 
 class MarketError(ValueError):
@@ -86,8 +88,11 @@ def validate_symbol(market: str, symbol: str) -> str:
         raise MarketError(f"A 股 symbol 格式应为 600519.SH / 513100.SH / 000688.SH，收到：{symbol}")
     if market == MARKET_HK and not _HK_RE.match(text):
         raise MarketError(f"港股 symbol 格式应为 00700.HK / 800700.HK，收到：{symbol}")
-    if market == MARKET_US and not _US_RE.match(text):
-        raise MarketError(f"美股 symbol 格式应为 AAPL / QQQ / ^VIX，收到：{symbol}")
+    if market == MARKET_US:
+        if _CROSS_MARKET_SUFFIX_RE.match(text):
+            raise MarketError(f"美股 symbol 不应带 A 股/港股交易所后缀：{symbol}")
+        if not _US_RE.match(text):
+            raise MarketError(f"美股 symbol 格式应为 AAPL / QQQ / ^VIX，收到：{symbol}")
     return text
 
 
@@ -137,3 +142,33 @@ def infer_asset_type(market: str, symbol: str) -> str:
         if code.startswith(("15", "16")):
             return "ETF"
     return "STOCK"
+
+
+# CN_A 代码后缀 → 交易所（tushare stock_basic 不带 exchange 列，按后缀判定）
+_CN_A_EXCHANGES = {"SH": "SSE", "SZ": "SZSE", "BJ": "BSE"}
+
+
+def infer_exchange(market: str, symbol: str) -> str | None:
+    """推断交易所（executor 边界，纯函数）：源未提供 exchange 时的兜底。
+
+    - CN_A：按代码后缀 SH→SSE、SZ→SZSE、BJ→BSE；
+    - HK：SEHK；
+    - US：NYSE/NASDAQ 等无法由代码判定 → None（仅源显式提供时才有值）。
+    """
+    require_market(market)
+    if market == MARKET_CN_A:
+        return _CN_A_EXCHANGES.get(str(symbol or "").rsplit(".", 1)[-1].upper())
+    if market == MARKET_HK:
+        return "SEHK"
+    return None
+
+
+# 价格显示小数位：ETF 报价 3 位（如 1.234），其余 2 位。只影响展示——
+# 存储、校验、派生计算与接口返回的数值一律不舍入（I-26）。
+DEFAULT_PRICE_DIGITS = 2
+ETF_PRICE_DIGITS = 3
+
+
+def price_digits(asset_type: str | None) -> int:
+    """价格显示小数位：接口响应随带 price_digits，前端不各自按代码前缀猜。"""
+    return ETF_PRICE_DIGITS if str(asset_type or "").strip().upper() == "ETF" else DEFAULT_PRICE_DIGITS

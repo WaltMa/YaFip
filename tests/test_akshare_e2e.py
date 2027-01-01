@@ -1,6 +1,6 @@
 """akshare 港美股真实接口冒烟。
 
-- akshare 未装 / 断网时自动 skip；只做单个标的、小日期区间。
+- akshare 未安装时自动 skip；断网/接口错误会真实 FAIL；只做单个标的、小日期区间。
 """
 from __future__ import annotations
 

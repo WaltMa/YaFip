@@ -45,7 +45,7 @@ def test_config_api(tmp_path):
     view = client.get("/api/whitelist/config").json()["data"]
     assert "enabled" not in view  # 兼容字段已下线
     assert view["metric"] == "total_mv"
-    assert view["threshold_yi"] == 50.0
+    assert view["threshold_yi"] == 200.0
 
     updated = client.put(
         "/api/whitelist/config",
@@ -119,3 +119,41 @@ def test_member_api_validation_and_missing(tmp_path):
 
     missing_delete = client.delete("/api/whitelist/members/000002.SZ")
     assert missing_delete.status_code == 404
+
+
+# ======================================================================
+# 精选 ETF：清单接口与一键导入
+# ======================================================================
+def test_etf_catalog_and_import_api(tmp_path):
+    client, db, repo, config, _ = make_client(tmp_path)
+
+    catalog = client.get("/api/whitelist/etf-catalog").json()["data"]
+    assert len(catalog["items"]) == 39
+    assert catalog["meta_synced"] is False
+    assert catalog["categories"] == ["跨境指数", "红利", "A股宽基", "扩展·黄金", "扩展·行业主题", "扩展·债券商品"]
+
+    repo.upsert_instrument(
+        "CN_A",
+        [{"symbol": "513100.SH", "name": "纳指ETF", "asset_type": "ETF", "list_date": "2013-05-15"}],
+        source="tushare",
+    )
+    catalog = client.get("/api/whitelist/etf-catalog", params={"market": "CN_A"}).json()["data"]
+    assert catalog["meta_synced"] is True
+    assert [item["symbol"] for item in catalog["items"] if item["state"] == "available"] == ["513100.SH"]
+
+    imported = client.post(
+        "/api/whitelist/etf-catalog/import",
+        json={"symbols": ["513100.SH", "510300.SH", "159999.SZ"]},
+    )
+    assert imported.status_code == 200
+    data = imported.json()["data"]
+    assert data["added"] == ["513100.SH"]
+    assert {item["symbol"] for item in data["invalid"]} == {"510300.SH", "159999.SZ"}
+    assert all(item["error"] for item in data["invalid"])
+
+    again = client.post("/api/whitelist/etf-catalog/import", json={"symbols": ["513100.SH"]})
+    assert again.json()["data"]["existed"] == ["513100.SH"]
+    assert repo.member_count("CN_A") == 1
+
+    empty = client.post("/api/whitelist/etf-catalog/import", json={"symbols": []})
+    assert empty.status_code == 400

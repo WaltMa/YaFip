@@ -21,5 +21,11 @@ class QualityBody(BaseModel):
 def quality_scan(body: QualityBody, request: Request):
     """质量扫描（辅助任务，不入 5 类主任务注册表）。"""
     ctx = get_ctx(request)
-    task_id = ctx.data.create_quality_scan(body.model_dump())
+    payload = body.model_dump()
+    task_id = ctx.data.create_quality_scan(payload)
+    ctx.audit.write(
+        "quality.scan.submit",
+        str(payload.get("market") or "CN_A"),
+        f"range={payload.get('start') or '-'}~{payload.get('end') or '-'} symbols={len(payload.get('symbols') or [])}",
+    )
     return ok({"task_id": task_id})

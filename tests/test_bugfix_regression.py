@@ -48,7 +48,7 @@ def build_fetcher(tmp_path):
     repo = Repository(db)
     audit = AuditService(db)
     source = FakeSource()
-    whitelist = WhitelistService(db, repo, config, audit, source)
+    whitelist = WhitelistService(db, repo, config, audit)
     for code in FakeSource.STOCKS:
         whitelist.add_member(MARKET, code)
     seed_calendar(db, MARKET)
@@ -61,7 +61,7 @@ def build_quality(tmp_path) -> tuple[Database, QualityService]:
     db = make_db(tmp_path)
     config = ConfigService(db)
     repo = Repository(db)
-    whitelist = WhitelistService(db, repo, config, AuditService(db), FakeSource())
+    whitelist = WhitelistService(db, repo, config, AuditService(db))
     quality = QualityService(db, repo, config, whitelist)
     return db, quality
 
@@ -215,26 +215,29 @@ def test_recover_marks_pending_as_failed(tmp_path):
 
 
 def test_shutdown_leaves_no_pending(tmp_path):
-    import time
+    import threading
 
+    started = threading.Event()
+    release = threading.Event()
     db = make_db(tmp_path)
     center = TaskCenter(db, SSEBroker(), max_workers=2)
 
     def slow(ctx, params):
-        for _ in range(200):
-            ctx.checkpoint()
-            time.sleep(0.01)
+        started.set()  # 明确通知已进入 RUNNING，消除超时后空转通过
+        release.wait(10)
         return {}
 
     center.register("slow", slow)
     task_id = center.submit(_mk_spec("slow", "demo-shutdown"))
-    deadline = time.time() + 5.0
-    while time.time() < deadline and center.get(task_id)["status"] != "RUNNING":
-        time.sleep(0.02)
+    assert started.wait(5), "任务必须真正进入 RUNNING，否则前置条件不成立"
+    assert center.get(task_id)["status"] == "RUNNING"
+
     center.shutdown(wait_timeout=0.0)
     record = center.get(task_id)
     # 修复前：RUNNING 任务留在 RUNNING（非终态），进程退出后永远占着 lock_key
-    assert record["status"] in ("FAILED", "KILLED", "SUCCESS")
+    assert record["status"] == "FAILED", record["status"]
+    release.set()  # 让被中断的 handler 线程退出，避免拖慢后续用例
+    db.close_all()
 
 
 # ======================================================================
@@ -479,6 +482,12 @@ def test_quality_missing_days_respects_list_date(tmp_path):
 # D2a 源有数据但 0 命中 → 当日失败、不推水位
 # ======================================================================
 def test_fetcher_zero_hit_fails_and_keeps_watermark(tmp_path, monkeypatch):
+    """0 命中（源不覆盖标的）判失败且不推水位；连续 3 天同因失败触发断路器
+    提前终止（防止无水位时扫完整窗），错误信息含「0 命中」。"""
+    import pytest as _pytest
+
+    from yafip.data.fetcher import FetchParamError
+
     db, config, repo, whitelist, fetcher = build_fetcher(tmp_path)
     source = fetcher.source
     real_daily = source.get_daily
@@ -491,10 +500,8 @@ def test_fetcher_zero_hit_fails_and_keeps_watermark(tmp_path, monkeypatch):
         return temp
 
     monkeypatch.setattr(source, "get_daily", only_uncovered)
-    result = fetcher.run(FakeContext("t0"), {"market": MARKET, "mode": "incremental", "end": "2025-01-06"})
-    assert result["dates_done"] == 0
-    assert result["dates_failed"] == 3
-    assert "0 命中" in result["failed_units"][0]["error"]
+    with _pytest.raises(FetchParamError, match="0 命中"):
+        fetcher.run(FakeContext("t0"), {"market": MARKET, "mode": "incremental", "end": "2025-01-06"})
     # 不推进水位：白名单坏标的移除/修复前，这段历史不会被永久跳过
     assert repo.sync_state_watermark(MARKET) is None
     assert repo.bar_count() == 0

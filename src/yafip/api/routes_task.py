@@ -7,6 +7,7 @@ from fastapi.responses import StreamingResponse
 
 from yafip.api.deps import get_ctx
 from yafip.api.responses import ApiError, ok, page
+from yafip.data.executors import TASK_TYPE_LABELS
 
 router = APIRouter(prefix="/api/tasks", tags=["task"])
 
@@ -26,7 +27,17 @@ def _decode(record: dict) -> dict:
                 item[field] = json.loads(value)
             except json.JSONDecodeError:
                 pass
+    # 展示用中文名：与「任务提交」下拉同一张表（TASK_TYPE_LABELS）；未知/已下线类型回退为代码
+    item["task_type_label"] = TASK_TYPE_LABELS.get(item.get("task_type"), item.get("task_type"))
     return item
+
+
+def _keyword_task_types(keyword: str | None) -> list[str]:
+    """关键词命中中文名的任务类型（如「区间」→ bars.range）：列表显示的是中文名，搜索也要能按中文名命中。"""
+    text = (keyword or "").strip()
+    if not text:
+        return []
+    return [task_type for task_type, label in TASK_TYPE_LABELS.items() if text in label]
 
 
 # 注意：/stream 必须声明在 /{task_id} 之前
@@ -83,6 +94,7 @@ def list_tasks(
         executor=executor,
         market=market,
         keyword=keyword,
+        keyword_task_types=_keyword_task_types(keyword),
         start=start,
         end=end,
         page=page_number,
@@ -94,7 +106,17 @@ def list_tasks(
 @router.get("/{task_id}")
 def get_task(task_id: str, request: Request):
     ctx = get_ctx(request)
-    return ok(_decode(ctx.tasks.get(task_id)))
+    item = _decode(ctx.tasks.get(task_id))
+    # staging 批次登记（_sync_batch_table 维护）：任务详情展示抓取/校验/提交痕迹
+    item["staging_batches"] = [
+        dict(row)
+        for row in ctx.db.query(
+            "SELECT batch_id, market, dataset, rows, status, error, created_at, validated_at, applied_at "
+            "FROM staging_batch WHERE task_id=? ORDER BY created_at DESC LIMIT 20",
+            (task_id,),
+        )
+    ]
+    return ok(item)
 
 
 @router.get("/{task_id}/logs")
@@ -109,7 +131,9 @@ def kill_task(task_id: str, request: Request):
     ctx = get_ctx(request)
     ctx.tasks.kill(task_id)
     ctx.audit.write("task.kill", task_id)
-    return ok({"task_id": task_id, "status": "STOPPING"})
+    # RUNNING 任务经协作式取消会进入 STOPPING，PENDING 任务则直接是 KILLED；
+    # 回读真实状态，避免前端拿到与后续 SSE/详情不一致的硬编码值。
+    return ok({"task_id": task_id, "status": ctx.tasks.get(task_id)["status"]})
 
 
 @router.post("/{task_id}/retry", status_code=202)

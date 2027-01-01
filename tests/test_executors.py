@@ -40,9 +40,6 @@ def test_registry_validation_cases():
     with pytest.raises(ExecutorError, match="不适用市场"):
         reg.validate_submission("bars.range", "tushare.bars.range", MARKET_HK,
                                 {"start": "2025-01-01", "end": "2025-01-31"})
-    # 未实现执行器：当前全部实装；用未知执行器代替验证拒绝
-    with pytest.raises(ExecutorError, match="未知执行器"):
-        reg.validate_submission("meta.sync_all", "bogus.meta.sync_all", MARKET_HK, {})
     # 缺必填参数
     with pytest.raises(ExecutorError, match="缺少必填参数"):
         reg.validate_submission("bars.range", "tushare.bars.range", MARKET_CN_A, {})
@@ -50,6 +47,19 @@ def test_registry_validation_cases():
     with pytest.raises(ExecutorError, match="YYYY-MM-DD"):
         reg.validate_submission("bars.range", "tushare.bars.range", MARKET_CN_A,
                                 {"start": "20250101", "end": "2025-01-31"})
+
+
+def test_unimplemented_executor_is_hidden_and_rejected():
+    """implemented=False：不出现在可选列表，且提交时拒绝（此前零覆盖）。"""
+    reg = ExecutorRegistry()
+    reg.register(ExecutorSpec(
+        name="fake.meta.sync_all", task_type="meta.sync_all", source="fake",
+        markets=(MARKET_CN_A,), handler="fake.meta_sync_all", implemented=False,
+    ))
+    assert reg.list() == [], "未实现执行器不应出现在默认可选列表"
+    assert [s.name for s in reg.list(implemented_only=False)] == ["fake.meta.sync_all"]
+    with pytest.raises(ExecutorError, match="未实现"):
+        reg.validate_submission("meta.sync_all", "fake.meta.sync_all", MARKET_CN_A, {})
 
 
 def test_symbol_list_validation():
@@ -64,6 +74,31 @@ def test_symbol_list_validation():
         {"symbols": ["600519.SH", "000001.SZ"]},
     )
     assert spec.name == "tushare.meta.sync_symbols"
+
+
+def test_date_requires_zero_padded_iso():
+    reg = build_default_registry()
+    for bad in ("2024-1-2", "20240102"):
+        with pytest.raises(ExecutorError, match="补零"):
+            reg.validate_submission(
+                "bars.range", "tushare.bars.range", MARKET_CN_A,
+                {"start": bad, "end": "2025-01-31"},
+            )
+    spec = reg.validate_submission(
+        "bars.range", "tushare.bars.range", MARKET_CN_A,
+        {"start": "2024-01-02", "end": "2025-01-31"},
+    )
+    assert spec.name == "tushare.bars.range"
+
+
+def test_symbol_list_requires_list_type():
+    reg = build_default_registry()
+    for bad in (123, "600519.SH", {"a": 1}):
+        with pytest.raises(ExecutorError, match="必须是标的列表"):
+            reg.validate_submission(
+                "meta.sync_symbols", "tushare.meta.sync_symbols", MARKET_CN_A,
+                {"symbols": bad},
+            )
 
 
 def test_number_range_validation():
