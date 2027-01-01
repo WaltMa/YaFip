@@ -39,6 +39,8 @@ from yafip.data.rate_limit import RateLimiter
 
 logger = logging.getLogger("yafip")
 
+logger = logging.getLogger("yafip")
+
 # US 日历骨架：新浪仅支持 4 大指数；VIX 无接口本期不注册
 US_CAL_INDEX = ".INX"
 # HK 日历骨架：中华港股通精选100 指数（已实测存在于 index_hk_spot_sina）
